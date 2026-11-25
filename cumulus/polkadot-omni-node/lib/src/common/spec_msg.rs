@@ -228,7 +228,8 @@ impl Transport for DiscoveredTransport {
 				peer,
 				match outcome {
 					Outcome::Served => para_peers::Outcome::Success,
-					Outcome::Failed => para_peers::Outcome::RequestFailed,
+					// A refusal of a request another peer served counts as a failure.
+					Outcome::Failed | Outcome::Refused => para_peers::Outcome::RequestFailed,
 					Outcome::Bad => para_peers::Outcome::Garbage,
 				},
 			);

@@ -17,7 +17,8 @@
 
 //! The requester side of `/spec-msg/fetch/1`: try the source's peers in turn and accept the
 //! first response that verifies under the named root. Some refusals are expected, so a refusal is
-//! not reported; a response that does not verify is.
+//! reported only once another peer served the same request; a response that does not verify is
+//! always reported.
 
 use crate::{protocol::PROTOCOL_NAME, LOG_TARGET};
 use codec::{DecodeLimit, Encode, MaxEncodedLen};
@@ -44,6 +45,8 @@ pub enum Outcome {
 	/// The peer answered with junk, or with a response that does not verify under the root the
 	/// request named.
 	Bad,
+	/// The peer refused, with a [`FetchError`], a request another peer then served.
+	Refused,
 }
 
 /// How a request reaches a source's collators.
@@ -55,7 +58,8 @@ pub trait Transport: Send + Sync {
 	/// Send one encoded request to `peer` and return the encoded response.
 	async fn request(&self, peer: PeerId, request: Vec<u8>) -> Result<Vec<u8>, String>;
 
-	/// Note how a request to `source`'s `peer` went. A refusal is not reported.
+	/// Note how a request to `source`'s `peer` went. A refusal is reported, as
+	/// [`Outcome::Refused`], only when another peer served the request.
 	fn report(&self, _source: ParaId, _peer: PeerId, _outcome: Outcome) {}
 }
 
@@ -199,7 +203,7 @@ pub async fn fetch<T: Transport + ?Sized>(
 		};
 		match verified {
 			Ok(()) => {
-				transport.report(source, peer, Outcome::Served);
+				served(transport, source, peer, &refusals);
 				return Ok(response);
 			},
 			Err(VerifyError::FrontierMismatch)
@@ -215,7 +219,7 @@ pub async fn fetch<T: Transport + ?Sized>(
 					request.under,
 				);
 				// The response verifies on its own: the peer served the stream it was asked for.
-				transport.report(source, peer, Outcome::Served);
+				served(transport, source, peer, &refusals);
 				return Err(RequestError::Diverged);
 			},
 			Err(e) => {
@@ -228,6 +232,19 @@ pub async fn fetch<T: Transport + ?Sized>(
 		}
 	}
 	Err(RequestError::Unserved { refusals })
+}
+
+/// Report that `peer` served a request, and that each of `refusals` refused it.
+fn served<T: Transport + ?Sized>(
+	transport: &T,
+	source: ParaId,
+	peer: PeerId,
+	refusals: &[(PeerId, FetchError)],
+) {
+	transport.report(source, peer, Outcome::Served);
+	for (refused, _) in refusals {
+		transport.report(source, *refused, Outcome::Refused);
+	}
 }
 
 /// Fetch a register under `under`, following a position-only head reply from its verified frontier.
