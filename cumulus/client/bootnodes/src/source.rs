@@ -80,12 +80,35 @@ pub struct ParanodeAnswer {
 	pub provider: PeerId,
 	/// The para node the answer names.
 	pub peer_id: PeerId,
-	/// Its addresses on the para's network, at most [`MAX_ADDRESSES`].
+	/// Its addresses on the para's network, at most [`MAX_ADDRESSES`] from each provider that
+	/// named it.
 	pub addresses: Vec<Multiaddr>,
 	/// The genesis hash it claims for the para.
 	pub genesis_hash: Vec<u8>,
 	/// The fork id it claims for the para.
 	pub fork_id: Option<String>,
+}
+
+/// Add `answer` to `answers`, or its addresses to the answer that names the same node with the same
+/// genesis hash and fork id. A provider that names a node with another genesis hash or fork id
+/// then adds an answer of its own rather than replacing the node's, and one that names it with the
+/// same ones adds its addresses rather than replacing them.
+fn add_answer(answers: &mut Vec<ParanodeAnswer>, answer: ParanodeAnswer) {
+	let same = answers.iter_mut().find(|known| {
+		known.peer_id == answer.peer_id &&
+			known.genesis_hash == answer.genesis_hash &&
+			known.fork_id == answer.fork_id
+	});
+	match same {
+		Some(known) => {
+			for addr in answer.addresses {
+				if !known.addresses.contains(&addr) {
+					known.addresses.push(addr);
+				}
+			}
+		},
+		None => answers.push(answer),
+	}
 }
 
 /// The answer in `payload` from `provider`, or why it is unusable.
@@ -185,7 +208,7 @@ impl SourceDiscovery {
 	}
 
 	/// One round: every answer the para's providers give within `timeout`, at most one per para
-	/// node, never one naming `local_para_peer`.
+	/// node and the genesis hash and fork id it is named with, never one naming `local_para_peer`.
 	pub async fn round(
 		&self,
 		timeout: Duration,
@@ -267,8 +290,7 @@ impl SourceDiscovery {
 					};
 					match decode_answer(provider, &payload) {
 						Ok(answer) if answer.peer_id == local_para_peer => {},
-						Ok(answer) if answers.iter().any(|known| known.peer_id == answer.peer_id) => {},
-						Ok(answer) => answers.push(answer),
+						Ok(answer) => add_answer(&mut answers, answer),
 						Err(error) => debug!(target: LOG_TARGET, "Unusable answer from {provider:?} for {para_id:?}: {error}"),
 					}
 				},
@@ -331,6 +353,31 @@ mod tests {
 		let addrs = vec!["/ip4/1.2.3.4/tcp/1"; MAX_ADDRESSES + 5];
 		let answer = decode_answer(PeerId::random(), &response(&node, &addrs, 0, None)).unwrap();
 		assert_eq!(answer.addresses.len(), MAX_ADDRESSES);
+	}
+
+	#[test]
+	fn answers_are_kept_per_node_and_dht_and_merge_their_addresses() {
+		let node = PeerId::random();
+		let answer = |genesis: u8, addr: &str| ParanodeAnswer {
+			provider: PeerId::random(),
+			peer_id: node,
+			addresses: vec![addr.parse().unwrap()],
+			genesis_hash: vec![genesis; 32],
+			fork_id: None,
+		};
+		let mut answers = Vec::new();
+		add_answer(&mut answers, answer(1, "/ip4/1.2.3.4/tcp/1"));
+		// Another DHT for the same node is an answer of its own.
+		add_answer(&mut answers, answer(2, "/ip4/6.6.6.6/tcp/1"));
+		// The same DHT adds its addresses, once each.
+		add_answer(&mut answers, answer(1, "/ip4/6.6.6.6/tcp/1"));
+		add_answer(&mut answers, answer(1, "/ip4/1.2.3.4/tcp/1"));
+		assert_eq!(answers.len(), 2);
+		assert_eq!(
+			answers[0].addresses,
+			vec!["/ip4/1.2.3.4/tcp/1".parse().unwrap(), "/ip4/6.6.6.6/tcp/1".parse().unwrap()]
+		);
+		assert_eq!(answers[1].genesis_hash, vec![2; 32]);
 	}
 
 	#[test]

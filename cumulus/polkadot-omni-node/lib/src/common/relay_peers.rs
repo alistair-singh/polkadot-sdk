@@ -113,8 +113,16 @@ pub(crate) fn record_from(
 			continue;
 		}
 		let nodes = by_dht.entry(dht).or_default();
-		if !nodes.iter().any(|(peer_id, _)| *peer_id == answer.peer_id) {
-			nodes.push((answer.peer_id, addresses));
+		match nodes.iter_mut().find(|(peer_id, _)| *peer_id == answer.peer_id) {
+			// A node named again keeps its addresses and gets the new ones.
+			Some((_, known)) => {
+				for addr in addresses {
+					if !known.contains(&addr) {
+						known.push(addr);
+					}
+				}
+			},
+			None => nodes.push((answer.peer_id, addresses)),
 		}
 	}
 	let most = by_dht.values().map(Vec::len).max()?;
@@ -541,6 +549,25 @@ mod tests {
 		peers.sort();
 		peers.dedup();
 		assert_eq!(peers.len(), nodes.len());
+	}
+
+	#[test]
+	fn a_node_named_again_on_the_same_dht_has_one_vote_and_both_addresses() {
+		let (a, b) = (ed25519_peer(), ed25519_peer());
+		let answers = [
+			answer(a, &["/ip4/6.6.6.6/tcp/1"], 1, None),
+			answer(a, &["/ip4/8.8.8.8/tcp/1"], 1, Some("")),
+			answer(b, &["/ip4/1.1.1.1/tcp/1"], 2, None),
+			answer(ed25519_peer(), &["/ip4/1.1.1.1/tcp/2"], 2, None),
+		];
+		let record = record_from(&answers, None, false).unwrap();
+		assert_eq!(record.genesis, [2; 32], "a counts once");
+		let record = record_from(&answers[..3], None, false).unwrap();
+		assert_eq!(record.genesis, [1; 32], "the tie keeps the lowest");
+		let listed = record.addresses.iter().map(|addr| addr.to_vec()).collect::<Vec<_>>();
+		let expected = ["/ip4/6.6.6.6/tcp/1", "/ip4/8.8.8.8/tcp/1"]
+			.map(|addr| format!("{addr}/p2p/{a}").parse::<Multiaddr>().unwrap().to_vec());
+		assert_eq!(listed, expected.to_vec());
 	}
 
 	#[test]
