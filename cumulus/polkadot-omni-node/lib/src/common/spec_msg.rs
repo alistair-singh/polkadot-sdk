@@ -267,6 +267,7 @@ async fn read_own_peers<Block: NodeBlock>(
 /// The other paras the runtime's channels at `at` name: the recipients of the outbound
 /// channels, whose registers the watermark reader reads, and on a collator the paras the
 /// receiver consumes from.
+/// No para without a runtime that has `SpecMsgApi`, and `None` if the runtime cannot be asked.
 fn channel_paras<Block, RuntimeApi>(
 	client: &ParachainClient<Block, RuntimeApi>,
 	at: Block::Hash,
@@ -279,7 +280,7 @@ where
 	use sp_api::ApiExt;
 	let api = client.runtime_api();
 	if !api.has_api::<dyn SpecMsgApi<Block>>(at).ok()? {
-		return None;
+		return Some(BTreeSet::new());
 	}
 	let mut paras = BTreeSet::new();
 	for (stream, _) in api.outbound_frontiers(at).ok()? {
