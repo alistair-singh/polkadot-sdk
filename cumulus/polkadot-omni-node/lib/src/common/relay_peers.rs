@@ -221,7 +221,7 @@ fn records(rounds: Rounds) -> impl Stream<Item = Option<Vec<u8>>> + Unpin {
 			let chosen = Some((record.genesis, record.fork_id.clone()));
 			let dissenting = answers.iter().filter(|answer| dht_of(answer) != chosen).count();
 			if dissenting > 0 {
-				log::info!(
+				log::debug!(
 					target: LOG_TARGET,
 					"{dissenting} of {} nodes of {para_id:?} name another DHT or none; left them out",
 					answers.len(),
