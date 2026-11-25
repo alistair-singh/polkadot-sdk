@@ -22,9 +22,12 @@
 //!
 //! Nothing tells this node which genesis hash and fork id the para has, and every `/paranode`
 //! answer is untrusted. A record names the genesis hash and fork id most answering nodes agree on,
-//! and lists only those nodes. Lying providers can at worst lead this node to another DHT, which
-//! costs liveness: every message fetched from a peer is checked against the para's root on the
-//! relay chain, and a peer whose data fails the check is banned.
+//! and lists only those nodes. Lying providers can at worst lead this node to another DHT, or name
+//! nodes that do not serve, which costs liveness: every message fetched from a peer is checked
+//! against the para's root on the relay chain. The record is not trusted, so its nodes get the
+//! rules of the peers found on the para's DHT: one whose data fails the check is banned, and one
+//! that fails too often is removed. A record that has not changed is handed over again once no
+//! peer is left, so that the removed nodes are tried again.
 //!
 //! [`RelayPeers`] follows the paras this node exchanges messages with. A para it stops following
 //! has its record cleared, which closes the instance and forgets the para's peers, as when a para
@@ -215,7 +218,8 @@ fn records(rounds: Rounds) -> impl Stream<Item = Option<Vec<u8>>> + Unpin {
 					answers.len(),
 				);
 			}
-			if rounds.previous.as_ref() == Some(&record) {
+			// The same record again only once every peer is gone, e.g. removed after failures.
+			if rounds.previous.as_ref() == Some(&record) && !rounds.peers.peers().is_empty() {
 				continue;
 			}
 			log::info!(
@@ -306,7 +310,7 @@ impl RelayPeers {
 		for para in wanted {
 			let local = self.parachain_network.local_peer_id();
 			let entry = followed.entry(para).or_insert_with(|| Followed {
-				peers: Peers::new(para.into(), self.allow_private_ip, local),
+				peers: Peers::new(para.into(), self.allow_private_ip, local, false),
 				stop: None,
 			});
 			if entry.stop.is_some() {

@@ -30,7 +30,10 @@
 //! The peers it finds are kept in an [`AddressRecord`], for the messaging layer to dial through
 //! [`Peers`]: the record's bootnodes, and up to [`MAX_DISCOVERED_PEERS`] peers found on the DHT.
 //! The messaging layer reports how each request went, and a peer that fails
-//! [`FAILURES_TO_REMOVE`] times in a row is removed.
+//! [`FAILURES_TO_REMOVE`] times in a row is removed. A record is trusted or not: on JAM governance
+//! lists its bootnodes, which stay until a record replaces or clears them, while any provider on
+//! the relay chain DHT can name a bootnode, which is then treated as a discovered peer is, but
+//! kept apart from them.
 //!
 //! The record's source is not trusted, so this skips what it could not use: a record whose fork
 //! id [`pallet_bootnodes::is_valid_fork_id`] rejects, an address
@@ -137,7 +140,7 @@ pub(crate) enum Outcome {
 	Garbage,
 }
 
-/// A peer found on the DHT.
+/// A peer found on the DHT, or a bootnode.
 struct Discovered {
 	peer_id: PeerId,
 	addresses: Vec<Multiaddr>,
@@ -176,15 +179,22 @@ impl Banned {
 /// A peer found on the DHT only takes a free slot, and never pushes out another; at most
 /// [`MAX_NEW_PEERS_PER_ROUND`] take one per discovery round. It loses its slot once it fails
 /// [`FAILURES_TO_REMOVE`] times in a row, and may come back if found again. One that returns
-/// garbage is banned, unless the record lists it or listed it before the latest clear.
+/// garbage is banned, unless a trusted record lists it or listed it before the latest clear.
+///
+/// The bootnodes of a record that is not trusted follow the same rules, in a list of their own: a
+/// banned one is skipped, one that fails too often is removed until a record lists it again or the
+/// DHT finds it, and one that returns garbage is banned.
 struct AddressRecord {
 	para_id: u32,
 	allow_private_ip: bool,
 	local_peer_id: PeerId,
+	/// Whether the records' bootnodes are trusted to stay: true on JAM, where governance lists
+	/// them, false where any provider can name them.
+	trusted: bool,
 	/// This node's own addresses, without `/p2p`, as last told.
 	own_addresses: HashSet<Multiaddr>,
 	/// The bootnodes of the latest record, apart from the discovered peers.
-	bootnodes: Vec<(PeerId, Vec<Multiaddr>)>,
+	bootnodes: Vec<Discovered>,
 	/// The bootnodes the latest clear forgot.
 	cleared_bootnodes: HashSet<PeerId>,
 	/// In the order they were found.
@@ -195,11 +205,12 @@ struct AddressRecord {
 }
 
 impl AddressRecord {
-	fn new(para_id: u32, allow_private_ip: bool, local_peer_id: PeerId) -> Self {
+	fn new(para_id: u32, allow_private_ip: bool, local_peer_id: PeerId, trusted: bool) -> Self {
 		Self {
 			para_id,
 			allow_private_ip,
 			local_peer_id,
+			trusted,
 			own_addresses: HashSet::new(),
 			bootnodes: Vec::new(),
 			cleared_bootnodes: HashSet::new(),
@@ -209,29 +220,47 @@ impl AddressRecord {
 		}
 	}
 
+	/// `seeds` without the banned peers, unless the record is trusted.
+	fn unbanned(&self, seeds: Vec<(PeerId, Multiaddr)>) -> Vec<(PeerId, Multiaddr)> {
+		if self.trusted {
+			return seeds;
+		}
+		seeds
+			.into_iter()
+			.filter(|(peer_id, _)| !self.banned.contains(peer_id))
+			.collect()
+	}
+
 	/// Replace the bootnodes with the first [`MAX_BOOTNODES`] peers of `seeds` other than this
-	/// node, keeping the discovered peers. A discovered peer that is now a bootnode leaves its
-	/// slot.
+	/// node and, unless the record is trusted, not banned, keeping the discovered peers. A
+	/// discovered peer that is now a bootnode leaves its slot. A peer that stays a bootnode keeps
+	/// its failures.
 	fn set_bootnodes(&mut self, seeds: Vec<(PeerId, Multiaddr)>) {
-		let mut bootnodes: Vec<(PeerId, Vec<Multiaddr>)> = Vec::new();
-		for (peer_id, addr) in
-			seeds.into_iter().filter(|(peer_id, _)| *peer_id != self.local_peer_id)
+		let mut bootnodes: Vec<Discovered> = Vec::new();
+		for (peer_id, addr) in self
+			.unbanned(seeds)
+			.into_iter()
+			.filter(|(peer_id, _)| *peer_id != self.local_peer_id)
 		{
-			if let Some((_, addresses)) = bootnodes.iter_mut().find(|(known, _)| *known == peer_id)
-			{
-				merge(addresses, [addr]);
+			if let Some(known) = bootnodes.iter_mut().find(|known| known.peer_id == peer_id) {
+				merge(&mut known.addresses, [addr]);
 			} else if bootnodes.len() < MAX_BOOTNODES {
-				bootnodes.push((peer_id, vec![addr]));
+				let failures = self
+					.bootnodes
+					.iter()
+					.find(|known| known.peer_id == peer_id)
+					.map_or(0, |known| known.failures);
+				bootnodes.push(Discovered { peer_id, addresses: vec![addr], failures });
 			}
 		}
 		self.discovered
-			.retain(|peer| !bootnodes.iter().any(|(bootnode, _)| *bootnode == peer.peer_id));
+			.retain(|peer| !bootnodes.iter().any(|bootnode| bootnode.peer_id == peer.peer_id));
 		self.bootnodes = bootnodes;
 	}
 
 	/// Forget the bootnodes and the discovered peers. The banned peers stay banned.
 	fn clear(&mut self) {
-		self.cleared_bootnodes = self.bootnodes.drain(..).map(|(peer_id, _)| peer_id).collect();
+		self.cleared_bootnodes = self.bootnodes.drain(..).map(|peer| peer.peer_id).collect();
 		self.discovered.clear();
 	}
 
@@ -294,33 +323,47 @@ impl AddressRecord {
 	/// Act on how a request to `peer_id` went.
 	fn report(&mut self, peer_id: PeerId, outcome: Outcome) {
 		let para_id = self.para_id;
-		let Some(index) = self.discovered.iter().position(|peer| peer.peer_id == peer_id) else {
+		let trusted = self.trusted;
+		let peers =
+			if let Some(index) = self.discovered.iter().position(|peer| peer.peer_id == peer_id) {
+				Some((&mut self.discovered, index))
+			} else if trusted {
+				None
+			} else {
+				self.bootnodes
+					.iter()
+					.position(|peer| peer.peer_id == peer_id)
+					.map(|index| (&mut self.bootnodes, index))
+			};
+		let Some((peers, index)) = peers else {
 			if outcome == Outcome::Garbage {
-				if self.is_bootnode(&peer_id) || self.cleared_bootnodes.contains(&peer_id) {
+				if trusted &&
+					(self.is_bootnode(&peer_id) || self.cleared_bootnodes.contains(&peer_id))
+				{
 					// TODO: open question; governance listed the bootnode, so it is not banned.
 					tracing::error!(target: LOG_TARGET, para_id, %peer_id, "A bootnode of the para returned data that fails the root check.");
 				} else {
 					// A peer that already left the record, e.g. after failures, is banned too.
-					tracing::error!(target: LOG_TARGET, para_id, %peer_id, "A former peer of the para returned data that fails the root check; banning it.");
+					log_garbage(trusted, para_id, &peer_id, "A former peer of the para");
 					self.banned.insert(peer_id);
 				}
 			}
-			// A bootnode stays until a record replaces or clears it.
+			// A trusted bootnode stays until a record replaces or clears it.
 			return;
 		};
 		match outcome {
-			Outcome::Success => self.discovered[index].failures = 0,
+			Outcome::Success => peers[index].failures = 0,
 			Outcome::RequestFailed | Outcome::DialFailed => {
-				let peer = &mut self.discovered[index];
+				let peer = &mut peers[index];
 				peer.failures += 1;
 				if peer.failures >= FAILURES_TO_REMOVE {
 					tracing::debug!(target: LOG_TARGET, para_id, %peer_id, ?outcome, "Removing a peer of the para.");
-					self.discovered.remove(index);
+					peers.remove(index);
 				}
 			},
 			Outcome::Garbage => {
-				tracing::error!(target: LOG_TARGET, para_id, %peer_id, "A peer of the para returned data that fails the root check; banning it.");
-				self.discovered.remove(index);
+				log_garbage(trusted, para_id, &peer_id, "A peer of the para");
+				peers.remove(index);
 				self.banned.insert(peer_id);
 			},
 		}
@@ -328,12 +371,25 @@ impl AddressRecord {
 
 	/// The peers to dial, each with its addresses: the bootnodes first, then the discovered peers.
 	fn peers(&self) -> Vec<(PeerId, Vec<Multiaddr>)> {
-		let discovered = self.discovered.iter().map(|peer| (peer.peer_id, peer.addresses.clone()));
-		self.bootnodes.iter().cloned().chain(discovered).collect()
+		self.bootnodes
+			.iter()
+			.chain(&self.discovered)
+			.map(|peer| (peer.peer_id, peer.addresses.clone()))
+			.collect()
 	}
 
 	fn is_bootnode(&self, peer_id: &PeerId) -> bool {
-		self.bootnodes.iter().any(|(bootnode, _)| bootnode == peer_id)
+		self.bootnodes.iter().any(|bootnode| bootnode.peer_id == *peer_id)
+	}
+}
+
+/// Log that `who`, `peer_id`, returned data that fails the root check and is banned: as an error
+/// for a trusted record, while for one any provider can name a peer in, only as a debug message.
+fn log_garbage(trusted: bool, para_id: u32, peer_id: &PeerId, who: &str) {
+	if trusted {
+		tracing::error!(target: LOG_TARGET, para_id, %peer_id, "{who} returned data that fails the root check; banning it.");
+	} else {
+		tracing::debug!(target: LOG_TARGET, para_id, %peer_id, "{who} returned data that fails the root check; banning it.");
 	}
 }
 
@@ -365,9 +421,19 @@ pub(crate) struct Peers(Arc<Mutex<AddressRecord>>);
 
 impl Peers {
 	/// The peers of `para_id`, never `local_peer_id`, keeping non-global addresses only with
-	/// `allow_private_ip`.
-	pub(crate) fn new(para_id: u32, allow_private_ip: bool, local_peer_id: PeerId) -> Self {
-		Self(Arc::new(Mutex::new(AddressRecord::new(para_id, allow_private_ip, local_peer_id))))
+	/// `allow_private_ip`, from records whose bootnodes are `trusted` or not.
+	pub(crate) fn new(
+		para_id: u32,
+		allow_private_ip: bool,
+		local_peer_id: PeerId,
+		trusted: bool,
+	) -> Self {
+		Self(Arc::new(Mutex::new(AddressRecord::new(
+			para_id,
+			allow_private_ip,
+			local_peer_id,
+			trusted,
+		))))
 	}
 
 	fn lock(&self) -> MutexGuard<'_, AddressRecord> {
@@ -740,8 +806,10 @@ async fn on_value(
 			},
 		}
 	}
-	let local_peer_id = peers.lock().local_peer_id;
-	let seeds = seeds(&record, allow_private_ip, &local_peer_id);
+	let seeds = {
+		let record_peers = peers.lock();
+		record_peers.unbanned(seeds(&record, allow_private_ip, &record_peers.local_peer_id))
+	};
 	if let Some(dht) = dht {
 		dht.seed(&seeds).await;
 	}
@@ -763,7 +831,7 @@ mod tests {
 		local: impl NetworkStateInfo,
 		queries: Arc<Semaphore>,
 	) {
-		let peers = Peers::new(para_id, allow_private_ip, local.local_peer_id());
+		let peers = Peers::new(para_id, allow_private_ip, local.local_peer_id(), true);
 		super::discover(peers, current, values, kademlia, local, queries).await
 	}
 	use codec::Encode;
@@ -814,11 +882,11 @@ mod tests {
 	}
 
 	fn address_record(allow_private_ip: bool) -> AddressRecord {
-		AddressRecord::new(0, allow_private_ip, ours())
+		AddressRecord::new(0, allow_private_ip, ours(), true)
 	}
 
 	fn shared_peers() -> Peers {
-		Peers::new(0, false, ours())
+		Peers::new(0, false, ours(), true)
 	}
 
 	fn address(seed: u32, addr: &str) -> Multiaddr {
@@ -917,7 +985,7 @@ mod tests {
 		drop(config);
 		let record = record(&[(1, "/ip4/8.8.8.8/tcp/1"), (2, "/ip4/8.8.4.4/tcp/2")]).encode();
 		let values = futures::stream::iter([Some(record.clone())]);
-		let peers = Peers::new(0, true, ours());
+		let peers = Peers::new(0, true, ours(), true);
 
 		let run = super::discover(
 			peers.clone(),
@@ -1140,6 +1208,90 @@ mod tests {
 		assert!(!banned.contains(&ids[0]));
 		assert!(ids[1..].iter().all(|id| banned.contains(id)));
 		assert_eq!((banned.order.len(), banned.set.len()), (MAX_BANNED, MAX_BANNED));
+	}
+
+	/// A record whose bootnodes any provider can name, as on the relay chain DHT.
+	fn untrusted() -> AddressRecord {
+		AddressRecord::new(0, false, ours(), false)
+	}
+
+	#[test]
+	fn an_untrusted_bootnode_that_returns_garbage_is_banned_and_not_listed_again() {
+		let mut record = untrusted();
+		let seeds = vec![
+			(peer(1), address(1, "/ip4/8.8.8.8/tcp/1")),
+			(peer(2), address(2, "/ip4/8.8.8.8/tcp/2")),
+		];
+		record.set_bootnodes(seeds.clone());
+		record.report(peer(1), Outcome::Garbage);
+		assert_eq!(ids(&record), vec![peer(2)]);
+
+		assert_eq!(record.unbanned(seeds.clone()), seeds[1..].to_vec());
+		record.set_bootnodes(seeds);
+		assert_eq!(ids(&record), vec![peer(2)], "a banned peer is no bootnode");
+		assert!(!record.found(peer(1), [at(1)]), "nor found on the DHT");
+
+		// So is one the latest clear forgot.
+		record.clear();
+		record.report(peer(2), Outcome::Garbage);
+		assert!(!record.found(peer(2), [at(1)]));
+	}
+
+	#[test]
+	fn an_untrusted_bootnode_that_fails_too_often_is_removed_until_listed_again() {
+		let mut record = untrusted();
+		let seeds = vec![
+			(peer(1), address(1, "/ip4/8.8.8.8/tcp/1")),
+			(peer(2), address(2, "/ip4/8.8.8.8/tcp/2")),
+		];
+		record.set_bootnodes(seeds.clone());
+		report(&mut record, peer(1), Outcome::RequestFailed, FAILURES_TO_REMOVE - 1);
+		record.report(peer(1), Outcome::Success);
+		report(&mut record, peer(1), Outcome::RequestFailed, FAILURES_TO_REMOVE - 1);
+		assert_eq!(ids(&record), vec![peer(1), peer(2)], "the success started the count over");
+
+		// A record that lists it again keeps its failures.
+		record.set_bootnodes(seeds.clone());
+		record.report(peer(1), Outcome::DialFailed);
+		assert_eq!(ids(&record), vec![peer(2)]);
+
+		// It is not banned: a record lists it again, or the DHT finds it.
+		record.set_bootnodes(seeds.clone());
+		assert_eq!(ids(&record), vec![peer(1), peer(2)]);
+		report(&mut record, peer(1), Outcome::RequestFailed, FAILURES_TO_REMOVE);
+		assert!(record.found(peer(1), [at(1)]));
+		assert_eq!(ids(&record), vec![peer(2), peer(1)]);
+	}
+
+	#[test]
+	fn untrusted_bootnodes_are_kept_apart_from_the_discovered_peers() {
+		let mut record = untrusted();
+		for seed in 10..10 + MAX_DISCOVERED_PEERS as u32 {
+			assert!(record.found(peer(seed), [at(1)]));
+		}
+		let bootnodes = (1..=MAX_BOOTNODES as u32)
+			.map(|seed| (peer(seed), address(seed, "/ip4/8.8.8.8/tcp/1")));
+		record.set_bootnodes(bootnodes.collect());
+		assert_eq!(ids(&record).len(), MAX_BOOTNODES + MAX_DISCOVERED_PEERS);
+		assert_eq!(record.bootnodes.len(), MAX_BOOTNODES);
+		assert_eq!(record.discovered.len(), MAX_DISCOVERED_PEERS);
+	}
+
+	#[test]
+	fn a_trusted_bootnode_stays_whatever_it_returns() {
+		let mut record = address_record(false);
+		let seeds = vec![(peer(1), address(1, "/ip4/8.8.8.8/tcp/1"))];
+		record.set_bootnodes(seeds.clone());
+		report(&mut record, peer(1), Outcome::RequestFailed, FAILURES_TO_REMOVE);
+		record.report(peer(1), Outcome::Garbage);
+		assert_eq!(ids(&record), vec![peer(1)]);
+		record.discovered.push(Discovered {
+			peer_id: peer(2),
+			addresses: vec![at(1)],
+			failures: 0,
+		});
+		record.report(peer(2), Outcome::Garbage);
+		assert_eq!(record.unbanned(vec![(peer(2), at(1))]).len(), 1, "a trusted record skips none");
 	}
 
 	#[test]
