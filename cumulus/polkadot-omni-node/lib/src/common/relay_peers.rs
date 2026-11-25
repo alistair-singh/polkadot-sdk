@@ -46,6 +46,7 @@ use sc_network::{
 use sc_service::SpawnTaskHandle;
 use std::{
 	collections::{BTreeMap, BTreeSet},
+	future::Future,
 	sync::Arc,
 	time::Duration,
 };
@@ -328,19 +329,17 @@ impl RelayPeers {
 	}
 
 	async fn run(self, para: ParaId, peers: Peers, stop: oneshot::Receiver<()>) {
-		let discovery = match SourceDiscovery::new(
-			para,
-			self.relay_chain_interface.clone(),
-			self.relay_chain_network.clone(),
-			self.relay_chain_fork_id.clone(),
-		)
-		.await
-		{
-			Ok(discovery) => discovery,
-			Err(error) => {
-				log::error!(target: LOG_TARGET, "Unable to discover {para:?}: {error}");
-				return;
-			},
+		let mut stop = stop.fuse();
+		let new = || {
+			SourceDiscovery::new(
+				para,
+				self.relay_chain_interface.clone(),
+				self.relay_chain_network.clone(),
+				self.relay_chain_fork_id.clone(),
+			)
+		};
+		let Some(discovery) = retrying(para, new, RETRY_INTERVAL, &mut stop).await else {
+			return;
 		};
 		let values = records(Rounds {
 			discovery,
@@ -348,7 +347,7 @@ impl RelayPeers {
 			local_para_peer: self.parachain_network.local_peer_id(),
 			allow_private_ip: self.allow_private_ip,
 			previous: None,
-			stop: stop.fuse(),
+			stop,
 			first: true,
 			stopped: false,
 		});
@@ -364,9 +363,61 @@ impl RelayPeers {
 	}
 }
 
+/// What `make` gives, made again every `interval` while it fails, or `None` once `stop` fires or
+/// is dropped.
+async fn retrying<T, E: std::fmt::Display, F: Future<Output = Result<T, E>>>(
+	para: ParaId,
+	mut make: impl FnMut() -> F,
+	interval: Duration,
+	stop: &mut futures::future::Fuse<oneshot::Receiver<()>>,
+) -> Option<T> {
+	loop {
+		futures::select! {
+			made = Box::pin(make().fuse()) => match made {
+				Ok(made) => return Some(made),
+				Err(error) => log::warn!(target: LOG_TARGET, "Unable to discover {para:?}, trying again in {interval:?}: {error}"),
+			},
+			_ = &mut *stop => return None,
+		}
+		futures::select! {
+			_ = futures_timer::Delay::new(interval).fuse() => {},
+			_ = &mut *stop => return None,
+		}
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[tokio::test]
+	async fn discovery_is_made_again_until_it_works_or_is_stopped() {
+		let (_keep, stopped) = oneshot::channel::<()>();
+		let mut stop = stopped.fuse();
+		let mut attempts = 0;
+		let make = || {
+			attempts += 1;
+			futures::future::ready(if attempts < 3 { Err("not yet") } else { Ok(attempts) })
+		};
+		let interval = Duration::from_millis(1);
+		assert_eq!(retrying(ParaId::from(1), make, interval, &mut stop).await, Some(3));
+
+		let (stopper, stopped) = oneshot::channel::<()>();
+		let mut stop = stopped.fuse();
+		let failing = || futures::future::ready(Err::<(), _>("never"));
+		let retry = retrying(ParaId::from(1), failing, Duration::from_secs(3600), &mut stop);
+		drop(stopper);
+		let stopped = tokio::time::timeout(Duration::from_secs(5), retry).await;
+		assert_eq!(stopped, Ok(None), "a stop ends the wait for the next attempt");
+
+		// Also while an attempt is pending.
+		let (stopper, stopped) = oneshot::channel::<()>();
+		let mut stop = stopped.fuse();
+		let pending = || futures::future::pending::<Result<(), &str>>();
+		let retry = retrying(ParaId::from(1), pending, interval, &mut stop);
+		drop(stopper);
+		assert_eq!(tokio::time::timeout(Duration::from_secs(5), retry).await, Ok(None));
+	}
 
 	fn answer(
 		peer_id: PeerId,
