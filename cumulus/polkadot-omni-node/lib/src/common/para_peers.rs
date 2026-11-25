@@ -233,8 +233,8 @@ impl AddressRecord {
 
 	/// Replace the bootnodes with the first [`MAX_BOOTNODES`] peers of `seeds` other than this
 	/// node and, unless the record is trusted, not banned, keeping the discovered peers. A
-	/// discovered peer that is now a bootnode leaves its slot. A peer that stays a bootnode keeps
-	/// its failures.
+	/// discovered peer that is now a bootnode leaves its slot, and its addresses are added to the
+	/// record's. A peer that stays a bootnode keeps its failures.
 	fn set_bootnodes(&mut self, seeds: Vec<(PeerId, Multiaddr)>) {
 		let mut bootnodes: Vec<Discovered> = Vec::new();
 		for (peer_id, addr) in self
@@ -253,8 +253,15 @@ impl AddressRecord {
 				bootnodes.push(Discovered { peer_id, addresses: vec![addr], failures });
 			}
 		}
-		self.discovered
-			.retain(|peer| !bootnodes.iter().any(|bootnode| bootnode.peer_id == peer.peer_id));
+		self.discovered.retain(|peer| {
+			let Some(bootnode) =
+				bootnodes.iter_mut().find(|bootnode| bootnode.peer_id == peer.peer_id)
+			else {
+				return true;
+			};
+			merge(&mut bootnode.addresses, peer.addresses.iter().cloned());
+			false
+		});
 		self.bootnodes = bootnodes;
 	}
 
@@ -275,19 +282,16 @@ impl AddressRecord {
 	}
 
 	/// Note `peer_id` found on the DHT at `addresses`. Of those, only the ones [`is_dialable`]
-	/// accepts and that are not this node's own are kept. A known peer gets the new addresses; a
-	/// new one with any is added if a slot is free, this round has added fewer than
-	/// [`MAX_NEW_PEERS_PER_ROUND`], and it is neither banned nor this node. Returns whether it was
-	/// added.
+	/// accepts and that are not this node's own are kept. A known peer, a bootnode included, gets
+	/// the new addresses; a new one with any is added if a slot is free, this round has added fewer
+	/// than [`MAX_NEW_PEERS_PER_ROUND`], and it is neither banned nor this node. Returns whether it
+	/// was added.
 	fn discovered(
 		&mut self,
 		peer_id: PeerId,
 		addresses: impl IntoIterator<Item = Multiaddr>,
 	) -> bool {
-		if peer_id == self.local_peer_id ||
-			self.banned.contains(&peer_id) ||
-			self.is_bootnode(&peer_id)
-		{
+		if peer_id == self.local_peer_id || self.banned.contains(&peer_id) {
 			return false;
 		}
 		let usable = addresses
@@ -297,7 +301,12 @@ impl AddressRecord {
 					!self.own_addresses.contains(&without_peer_id(addr.clone()))
 			})
 			.collect::<Vec<_>>();
-		if let Some(known) = self.discovered.iter_mut().find(|peer| peer.peer_id == peer_id) {
+		if let Some(known) = self
+			.bootnodes
+			.iter_mut()
+			.chain(&mut self.discovered)
+			.find(|peer| peer.peer_id == peer_id)
+		{
 			merge(&mut known.addresses, usable);
 			return false;
 		}
@@ -1051,6 +1060,19 @@ mod tests {
 		// A bootnode found on the DHT takes no slot.
 		assert!(!record.found(peer(1), [at(1)]));
 		assert_eq!(ids(&record), peers);
+	}
+
+	#[test]
+	fn a_bootnode_keeps_the_addresses_it_was_discovered_at_and_gets_new_ones() {
+		let mut record = address_record(false);
+		assert!(record.found(peer(1), [at(1)]));
+		let listed = address(1, "/ip4/8.8.4.4/tcp/1");
+		record.set_bootnodes(vec![(peer(1), listed.clone())]);
+		assert_eq!(record.peers(), vec![(peer(1), vec![listed.clone(), at(1)])]);
+		assert!(record.discovered.is_empty(), "it left its slot");
+
+		assert!(!record.found(peer(1), [at(2)]));
+		assert_eq!(record.peers(), vec![(peer(1), vec![listed, at(1), at(2)])]);
 	}
 
 	/// Report `outcome` for `peer_id` `times` times.
