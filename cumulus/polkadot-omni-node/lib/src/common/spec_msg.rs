@@ -51,7 +51,7 @@ use sc_network_sync::SyncingService;
 use sc_service::TaskManager;
 use sp_api::ProvideRuntimeApi;
 use std::{
-	collections::{BTreeMap, BTreeSet, HashSet},
+	collections::{BTreeMap, BTreeSet, HashMap, HashSet},
 	sync::Arc,
 	time::Duration,
 };
@@ -192,8 +192,8 @@ struct DiscoveredTransport {
 	requests: NetworkTransport,
 	relay_peers: RelayPeers,
 	own_peers: Arc<parking_lot::Mutex<Vec<PeerId>>>,
-	/// The addresses already given to the network, so each is given once.
-	known: parking_lot::Mutex<HashSet<(PeerId, Multiaddr)>>,
+	/// Per para, the addresses of its peers as last listed, which the network has been given.
+	known: parking_lot::Mutex<HashMap<ParaId, HashSet<(PeerId, Multiaddr)>>>,
 }
 
 #[async_trait::async_trait]
@@ -205,12 +205,8 @@ impl Transport for DiscoveredTransport {
 		let Some(peers) = self.relay_peers.peers(source) else { return Vec::new() };
 		let peers = peers.peers();
 		let mut known = self.known.lock();
-		for (peer_id, addresses) in &peers {
-			for addr in addresses {
-				if known.insert((*peer_id, addr.clone())) {
-					self.network.add_known_address(*peer_id, addr.clone());
-				}
-			}
+		for (peer_id, addr) in new_addresses(known.entry(source).or_default(), &peers) {
+			self.network.add_known_address(peer_id, addr);
 		}
 		peers.into_iter().map(|(peer_id, _)| peer_id).collect()
 	}
@@ -235,6 +231,21 @@ impl Transport for DiscoveredTransport {
 			);
 		}
 	}
+}
+
+/// The addresses of `peers` that `known` does not hold, which then holds exactly those of `peers`,
+/// so that it does not grow beyond the peers listed.
+fn new_addresses(
+	known: &mut HashSet<(PeerId, Multiaddr)>,
+	peers: &[(PeerId, Vec<Multiaddr>)],
+) -> Vec<(PeerId, Multiaddr)> {
+	let current = peers
+		.iter()
+		.flat_map(|(peer_id, addresses)| addresses.iter().map(|addr| (*peer_id, addr.clone())))
+		.collect::<HashSet<_>>();
+	let new = current.difference(known).cloned().collect();
+	*known = current;
+	new
 }
 
 /// Keep `own_peers` at the peers sync is connected to.
@@ -306,5 +317,29 @@ async fn follow_channel_paras<Block, RuntimeApi>(
 			relay_peers.follow(&paras);
 			current = Some(paras);
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn addr(port: u16) -> Multiaddr {
+		format!("/ip4/8.8.8.8/tcp/{port}").parse().expect("a test address; qed")
+	}
+
+	#[test]
+	fn only_new_addresses_are_given_and_known_holds_the_latest_peers_only() {
+		let (a, b) = (PeerId::random(), PeerId::random());
+		let mut known = HashSet::new();
+		let mut given = new_addresses(&mut known, &[(a, vec![addr(1), addr(2)])]);
+		given.sort_by_key(|(_, addr)| addr.to_string());
+		assert_eq!(given, vec![(a, addr(1)), (a, addr(2))]);
+		assert!(new_addresses(&mut known, &[(a, vec![addr(1), addr(2)])]).is_empty());
+
+		// A peer that left is forgotten, and given again if it comes back.
+		assert_eq!(new_addresses(&mut known, &[(b, vec![addr(1)])]), vec![(b, addr(1))]);
+		assert_eq!(known, HashSet::from([(b, addr(1))]));
+		assert_eq!(new_addresses(&mut known, &[(a, vec![addr(2)])]), vec![(a, addr(2))]);
 	}
 }
