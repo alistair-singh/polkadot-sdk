@@ -601,8 +601,8 @@ impl Transport for Reporting {
 }
 
 #[test]
-fn each_peer_tried_is_reported_but_a_refusal_is_not() {
-	use crate::Outcome::{Bad, Failed, Served};
+fn each_peer_tried_is_reported_and_a_refusal_only_once_another_peer_served() {
+	use crate::Outcome::{Bad, Failed, Refused, Served};
 	let mut archive = TestArchive::open(Arc::new(MemoryStore::default()));
 	let mut model = Model::default();
 	let a = channel(2000);
@@ -635,6 +635,25 @@ fn each_peer_tried_is_reported_but_a_refusal_is_not() {
 	let unknown = messages(a, 0, other_root, u32::MAX);
 	assert!(run_fetch_with(&transport, &unknown, None).is_err());
 	assert_eq!(*transport.reports.lock(), vec![(source, transport.unreachable, Failed)]);
+
+	// A peer that refuses a request another peer then serves is reported.
+	let refuser = (PeerId::random(), TestPeer { archive: Arc::new(elsewhere), tamper: false });
+	let refuser_id = refuser.0;
+	let transport = Reporting {
+		unreachable: transport.unreachable,
+		inner: ArchiveTransport(vec![refuser, self::honest(&archive)]),
+		reports: Default::default(),
+	};
+	let honest_id = transport.inner.0[1].0;
+	assert!(run_fetch_with(&transport, &messages(a, 0, root, u32::MAX), None).is_ok());
+	assert_eq!(
+		*transport.reports.lock(),
+		vec![
+			(source, transport.unreachable, Failed),
+			(source, honest_id, Served),
+			(source, refuser_id, Refused)
+		]
+	);
 }
 
 fn run_fetch_with(
