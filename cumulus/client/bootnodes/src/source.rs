@@ -53,7 +53,7 @@ const LOG_TARGET: &str = "bootnodes::source";
 
 /// The most providers one round asks over `/paranode`. Anyone can publish a provider record under
 /// a para's key, so a round asks a random sample of those found rather than all of them.
-pub const MAX_PROVIDERS_ASKED: usize = 16;
+const MAX_PROVIDERS_ASKED: usize = 16;
 
 /// The providers of `found` to ask next, in random order: those not yet `asked` and not
 /// `local`, while fewer than [`MAX_PROVIDERS_ASKED`] have been asked. Each is added to `asked`.
@@ -112,7 +112,7 @@ fn add_answer(answers: &mut Vec<ParanodeAnswer>, answer: ParanodeAnswer) {
 }
 
 /// The answer in `payload` from `provider`, or why it is unusable.
-pub fn decode_answer(provider: PeerId, payload: &[u8]) -> Result<ParanodeAnswer, String> {
+pub(crate) fn decode_answer(provider: PeerId, payload: &[u8]) -> Result<ParanodeAnswer, String> {
 	let response = Response::decode(payload).map_err(|e| format!("not a response: {e}"))?;
 	let peer_id = PeerId::from_bytes(&response.peer_id).map_err(|e| format!("bad peer id: {e}"))?;
 	let addresses = response

@@ -16,11 +16,10 @@
 
 //! The peers of other paras, found on their DHTs.
 //!
-//! For every para this node exchanges messages with, a source of [`BootnodeRecord`]s names the
-//! para's DHT and some of its nodes: on JAM the record the para publishes to its key-value store,
-//! on Polkadot one built from the para's providers on the relay chain DHT (RFC-0008). [`discover`]
-//! runs a client-mode Kademlia instance on the DHT the latest record names, seeded with the
-//! record's addresses, to find more of the para's peers.
+//! For every para this node exchanges messages with, a [`BootnodeRecord`] names the para's DHT and
+//! some of its nodes, built from the para's providers on the relay chain DHT (RFC-0008) by
+//! `relay_peers`. [`discover`] runs a client-mode Kademlia instance on the DHT the latest record
+//! names, seeded with the record's addresses, to find more of the para's peers.
 //!
 //! It opens the instance when a record first appears, and a new one when a record names another
 //! genesis hash or fork id. When the record is cleared, it closes the instance and forgets the
@@ -30,18 +29,15 @@
 //! The peers it finds are kept in an [`AddressRecord`], for the messaging layer to dial through
 //! [`Peers`]: the record's bootnodes, and up to [`MAX_DISCOVERED_PEERS`] peers found on the DHT.
 //! The messaging layer reports how each request went, and a peer that fails
-//! [`FAILURES_TO_REMOVE`] times in a row is removed. A record is trusted or not: on JAM governance
-//! lists its bootnodes, which stay until a record replaces or clears them, while any provider on
-//! the relay chain DHT can name a bootnode, which is then treated as a discovered peer is, but
-//! kept apart from them.
+//! [`FAILURES_TO_REMOVE`] times in a row is removed. Any provider on the relay chain DHT can name
+//! a bootnode, so the record's bootnodes get the same rules as the peers found on the DHT, in a
+//! list of their own.
 //!
-//! The record's source is not trusted, so this skips what it could not use: a record whose fork
-//! id [`is_valid_fork_id`] rejects, an address without a bootnode's shape
-//! ([`has_bootnode_shape`]), and unless `--allow-private-ip` applies an address with a non-global
-//! IP. An address a DHT reports for a peer must have the same shape,
+//! The record's source is not trusted, so this skips what it could not use: an address without a
+//! bootnode's shape ([`has_bootnode_shape`]), and unless `--allow-private-ip` applies an address
+//! with a non-global IP. An address a DHT reports for a peer must have the same shape,
 //! the `/p2p/<peer id>` being optional but, if there, that peer's.
 
-use codec::{Decode, DecodeAll, Encode};
 use futures::{Stream, StreamExt};
 use ip_network::IpNetwork;
 use sc_network::{
@@ -77,9 +73,6 @@ const MAX_NEW_PEERS_PER_ROUND: usize = 5;
 /// The most bootnodes a record lists, and so the most seeded into a DHT.
 pub(crate) const MAX_BOOTNODES: usize = 8;
 
-/// The longest fork id accepted.
-const MAX_FORK_ID_LEN: usize = 32;
-
 /// The longest DNS name accepted in a bootnode's address.
 const MAX_DNS_LEN: usize = 253;
 
@@ -87,21 +80,14 @@ const MAX_DNS_LEN: usize = 253;
 pub(crate) type ForkId = Vec<u8>;
 
 /// A para's DHT and some of its nodes.
-#[derive(Encode, Decode, Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) struct BootnodeRecord {
 	/// Genesis hash of the chain.
 	pub genesis: [u8; 32],
-	/// Fork id of the chain.
+	/// Fork id of the chain: only letters, digits, `-` and `_`, as `relay_peers` checks.
 	pub fork_id: ForkId,
-	/// Each multiaddress in its binary form (`address.to_vec()`).
-	pub addresses: Vec<Vec<u8>>,
-}
-
-/// Whether `fork_id` is at most [`MAX_FORK_ID_LEN`] long and holds only letters, digits, `-` and
-/// `_`.
-pub(crate) fn is_valid_fork_id(fork_id: &[u8]) -> bool {
-	fork_id.len() <= MAX_FORK_ID_LEN &&
-		fork_id.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-' || *c == b'_')
+	/// Each with `/p2p/<peer id>` at its end.
+	pub addresses: Vec<Multiaddr>,
 }
 
 /// The most addresses kept for a peer: as many as a record may list.
@@ -155,13 +141,8 @@ pub(crate) fn discovery_queries() -> Arc<Semaphore> {
 pub(crate) enum Outcome {
 	/// The peer answered with data that passed the root check.
 	Success,
-	/// The peer was connected but the request failed.
+	/// The request failed, or the peer could not be dialled.
 	RequestFailed,
-	/// The peer could not be dialled.
-	// The spec-msg fetcher reports every failed request as `RequestFailed`, as it does not tell
-	// the two apart; the record counts both the same.
-	#[allow(dead_code)]
-	DialFailed,
 	/// The peer answered with data that failed the root check.
 	Garbage,
 }
@@ -170,7 +151,7 @@ pub(crate) enum Outcome {
 struct Discovered {
 	peer_id: PeerId,
 	addresses: Vec<Multiaddr>,
-	/// Failed requests and dials since the last success.
+	/// Failed requests since the last success.
 	failures: u32,
 }
 
@@ -205,24 +186,19 @@ impl Banned {
 /// A peer found on the DHT only takes a free slot, and never pushes out another; at most
 /// [`MAX_NEW_PEERS_PER_ROUND`] take one per discovery round. It loses its slot once it fails
 /// [`FAILURES_TO_REMOVE`] times in a row, and may come back if found again. One that returns
-/// garbage is banned, unless a trusted record lists it or listed it before the latest clear.
+/// garbage is banned.
 ///
-/// The bootnodes of a record that is not trusted follow the same rules, in a list of their own: a
-/// banned one is skipped, one that fails too often is removed until a record lists it again or the
-/// DHT finds it, and one that returns garbage is banned.
+/// The record's bootnodes follow the same rules, in a list of their own: a banned one is skipped,
+/// one that fails too often is removed until a record lists it again or the DHT finds it, and one
+/// that returns garbage is banned.
 struct AddressRecord {
 	para_id: u32,
 	allow_private_ip: bool,
 	local_peer_id: PeerId,
-	/// Whether the records' bootnodes are trusted to stay: true on JAM, where governance lists
-	/// them, false where any provider can name them.
-	trusted: bool,
 	/// This node's own addresses, without `/p2p`, as last told.
 	own_addresses: HashSet<Multiaddr>,
 	/// The bootnodes of the latest record, apart from the discovered peers.
 	bootnodes: Vec<Discovered>,
-	/// The bootnodes the latest clear forgot.
-	cleared_bootnodes: HashSet<PeerId>,
 	/// In the order they were found.
 	discovered: Vec<Discovered>,
 	/// Discovered peers added since the current discovery round started.
@@ -231,26 +207,21 @@ struct AddressRecord {
 }
 
 impl AddressRecord {
-	fn new(para_id: u32, allow_private_ip: bool, local_peer_id: PeerId, trusted: bool) -> Self {
+	fn new(para_id: u32, allow_private_ip: bool, local_peer_id: PeerId) -> Self {
 		Self {
 			para_id,
 			allow_private_ip,
 			local_peer_id,
-			trusted,
 			own_addresses: HashSet::new(),
 			bootnodes: Vec::new(),
-			cleared_bootnodes: HashSet::new(),
 			discovered: Vec::new(),
 			added_this_round: 0,
 			banned: Banned::default(),
 		}
 	}
 
-	/// `seeds` without the banned peers, unless the record is trusted.
+	/// `seeds` without the banned peers.
 	fn unbanned(&self, seeds: Vec<(PeerId, Multiaddr)>) -> Vec<(PeerId, Multiaddr)> {
-		if self.trusted {
-			return seeds;
-		}
 		seeds
 			.into_iter()
 			.filter(|(peer_id, _)| !self.banned.contains(peer_id))
@@ -258,7 +229,7 @@ impl AddressRecord {
 	}
 
 	/// Replace the bootnodes with the first [`MAX_BOOTNODES`] peers of `seeds` other than this
-	/// node and, unless the record is trusted, not banned, keeping the discovered peers. A
+	/// node and not banned, keeping the discovered peers. A
 	/// discovered peer that is now a bootnode leaves its slot, and its addresses are added to the
 	/// record's. A peer that stays a bootnode keeps its failures.
 	fn set_bootnodes(&mut self, seeds: Vec<(PeerId, Multiaddr)>) {
@@ -293,7 +264,7 @@ impl AddressRecord {
 
 	/// Forget the bootnodes and the discovered peers. The banned peers stay banned.
 	fn clear(&mut self) {
-		self.cleared_bootnodes = self.bootnodes.drain(..).map(|peer| peer.peer_id).collect();
+		self.bootnodes.clear();
 		self.discovered.clear();
 	}
 
@@ -358,12 +329,9 @@ impl AddressRecord {
 	/// Act on how a request to `peer_id` went.
 	fn report(&mut self, peer_id: PeerId, outcome: Outcome) {
 		let para_id = self.para_id;
-		let trusted = self.trusted;
 		let peers =
 			if let Some(index) = self.discovered.iter().position(|peer| peer.peer_id == peer_id) {
 				Some((&mut self.discovered, index))
-			} else if trusted {
-				None
 			} else {
 				self.bootnodes
 					.iter()
@@ -372,23 +340,15 @@ impl AddressRecord {
 			};
 		let Some((peers, index)) = peers else {
 			if outcome == Outcome::Garbage {
-				if trusted &&
-					(self.is_bootnode(&peer_id) || self.cleared_bootnodes.contains(&peer_id))
-				{
-					// TODO: open question; governance listed the bootnode, so it is not banned.
-					tracing::error!(target: LOG_TARGET, para_id, %peer_id, "A bootnode of the para returned data that fails the root check.");
-				} else {
-					// A peer that already left the record, e.g. after failures, is banned too.
-					log_garbage(trusted, para_id, &peer_id, "A former peer of the para");
-					self.banned.insert(peer_id);
-				}
+				// A peer that already left the record, e.g. after failures, is banned too.
+				tracing::debug!(target: LOG_TARGET, para_id, %peer_id, "A former peer of the para returned data that fails the root check; banning it.");
+				self.banned.insert(peer_id);
 			}
-			// A trusted bootnode stays until a record replaces or clears it.
 			return;
 		};
 		match outcome {
 			Outcome::Success => peers[index].failures = 0,
-			Outcome::RequestFailed | Outcome::DialFailed => {
+			Outcome::RequestFailed => {
 				let peer = &mut peers[index];
 				peer.failures += 1;
 				if peer.failures >= FAILURES_TO_REMOVE {
@@ -397,7 +357,7 @@ impl AddressRecord {
 				}
 			},
 			Outcome::Garbage => {
-				log_garbage(trusted, para_id, &peer_id, "A peer of the para");
+				tracing::debug!(target: LOG_TARGET, para_id, %peer_id, "A peer of the para returned data that fails the root check; banning it.");
 				peers.remove(index);
 				self.banned.insert(peer_id);
 			},
@@ -411,20 +371,6 @@ impl AddressRecord {
 			.chain(&self.discovered)
 			.map(|peer| (peer.peer_id, peer.addresses.clone()))
 			.collect()
-	}
-
-	fn is_bootnode(&self, peer_id: &PeerId) -> bool {
-		self.bootnodes.iter().any(|bootnode| bootnode.peer_id == *peer_id)
-	}
-}
-
-/// Log that `who`, `peer_id`, returned data that fails the root check and is banned: as an error
-/// for a trusted record, while for one any provider can name a peer in, only as a debug message.
-fn log_garbage(trusted: bool, para_id: u32, peer_id: &PeerId, who: &str) {
-	if trusted {
-		tracing::error!(target: LOG_TARGET, para_id, %peer_id, "{who} returned data that fails the root check; banning it.");
-	} else {
-		tracing::debug!(target: LOG_TARGET, para_id, %peer_id, "{who} returned data that fails the root check; banning it.");
 	}
 }
 
@@ -456,19 +402,9 @@ pub(crate) struct Peers(Arc<Mutex<AddressRecord>>);
 
 impl Peers {
 	/// The peers of `para_id`, never `local_peer_id`, keeping non-global addresses only with
-	/// `allow_private_ip`, from records whose bootnodes are `trusted` or not.
-	pub(crate) fn new(
-		para_id: u32,
-		allow_private_ip: bool,
-		local_peer_id: PeerId,
-		trusted: bool,
-	) -> Self {
-		Self(Arc::new(Mutex::new(AddressRecord::new(
-			para_id,
-			allow_private_ip,
-			local_peer_id,
-			trusted,
-		))))
+	/// `allow_private_ip`.
+	pub(crate) fn new(para_id: u32, allow_private_ip: bool, local_peer_id: PeerId) -> Self {
+		Self(Arc::new(Mutex::new(AddressRecord::new(para_id, allow_private_ip, local_peer_id))))
 	}
 
 	fn lock(&self) -> MutexGuard<'_, AddressRecord> {
@@ -556,24 +492,10 @@ impl Dht {
 	}
 }
 
-/// What a published value would do to the DHT the reader is on.
-#[derive(Debug, PartialEq, Eq)]
-enum Change {
-	/// Open an instance on another DHT, or on one after a clear.
-	Join,
-	/// Seed the DHT it is on, or clear the record.
-	Update,
-	/// Nothing: the value does not decode or has an invalid fork id.
-	Skip,
-}
-
-fn change(dht: &Option<Dht>, value: Option<&[u8]>) -> Change {
-	match decode(value) {
-		Ok(Some(record)) if !is_valid_fork_id(&record.fork_id) => Change::Skip,
-		Ok(Some(record)) if !dht.as_ref().is_some_and(|dht| dht.serves(&record)) => Change::Join,
-		Ok(_) => Change::Update,
-		Err(_) => Change::Skip,
-	}
+/// Whether `record` would open an instance: on another DHT than `dht`'s, or on one after a clear.
+/// Otherwise it seeds the DHT the reader is on, or clears the para's peers.
+fn joins(dht: &Option<Dht>, record: Option<&BootnodeRecord>) -> bool {
+	record.is_some_and(|record| !dht.as_ref().is_some_and(|dht| dht.serves(record)))
 }
 
 /// The joins of a para's DHT, at most one per [`MIN_REJOIN_INTERVAL`]. A record that would join
@@ -583,20 +505,18 @@ struct Rejoins {
 	/// When the latest join was attempted.
 	last: Option<Instant>,
 	/// The latest record that would have joined too soon after `last`.
-	pending: Option<Vec<u8>>,
+	pending: Option<BootnodeRecord>,
 }
 
 impl Rejoins {
-	/// Whether to act on `value` now, as `dht` is; if not, it is kept until [`Self::due`].
-	fn admit(&mut self, dht: &Option<Dht>, value: &Option<Vec<u8>>, now: Instant) -> bool {
-		match change(dht, value.as_deref()) {
-			Change::Join if self.last.is_some_and(|last| now < last + MIN_REJOIN_INTERVAL) => {
-				self.pending = value.clone();
+	/// Whether to act on `record` now, as `dht` is; if not, it is kept until [`Self::due`].
+	fn admit(&mut self, dht: &Option<Dht>, record: &Option<BootnodeRecord>, now: Instant) -> bool {
+		if joins(dht, record.as_ref()) {
+			if self.last.is_some_and(|last| now < last + MIN_REJOIN_INTERVAL) {
+				self.pending = record.clone();
 				return false;
-			},
-			Change::Join => self.last = Some(now),
-			Change::Update => {},
-			Change::Skip => return true,
+			}
+			self.last = Some(now);
 		}
 		self.pending = None;
 		true
@@ -608,16 +528,11 @@ impl Rejoins {
 	}
 
 	/// The pending record, to join with now.
-	fn take(&mut self, now: Instant) -> Option<Vec<u8>> {
+	fn take(&mut self, now: Instant) -> Option<BootnodeRecord> {
 		let pending = self.pending.take()?;
 		self.last = Some(now);
 		Some(pending)
 	}
-}
-
-/// The record in a published value; `None` when nothing is published.
-fn decode(value: Option<&[u8]>) -> Result<Option<BootnodeRecord>, codec::Error> {
-	value.map(|mut value| BootnodeRecord::decode_all(&mut value)).transpose()
 }
 
 /// The nodes of `record` to seed a DHT with, at most [`MAX_BOOTNODES`] and never `local_peer_id`.
@@ -630,23 +545,17 @@ fn seeds(
 		.addresses
 		.iter()
 		.take(MAX_BOOTNODES)
-		.filter_map(|address| known_bootnode(address, allow_private_ip))
+		.filter_map(|addr| known_bootnode(addr, allow_private_ip))
 		.filter(|(peer_id, _)| peer_id != local_peer_id)
 		.collect()
 }
 
-/// The peer `address` names and the address itself, or `None` for one this node should not use.
+/// The peer `addr` names and the address itself, or `None` for one this node should not use.
 pub(crate) fn known_bootnode(
-	address: &[u8],
+	addr: &Multiaddr,
 	allow_private_ip: bool,
 ) -> Option<(PeerId, Multiaddr)> {
-	let addr = match Multiaddr::try_from(address.to_vec()) {
-		Ok(addr) => addr,
-		Err(error) => {
-			tracing::debug!(target: LOG_TARGET, ?error, "Skipping a bootnode: its address is no multiaddr.");
-			return None;
-		},
-	};
+	let addr = addr.clone();
 	if !has_bootnode_shape(&addr, true) {
 		tracing::debug!(target: LOG_TARGET, %addr, "Skipping a bootnode: its address is not one a bootnode may list.");
 		return None;
@@ -678,8 +587,9 @@ fn has_bootnode_shape(addr: &Multiaddr, peer_id_required: bool) -> bool {
 	let mut parts = addr.iter();
 	let host = match parts.next() {
 		Some(Protocol::Ip4(_) | Protocol::Ip6(_)) => true,
-		Some(Protocol::Dns(name) | Protocol::Dns4(name) | Protocol::Dns6(name)) =>
-			is_valid_dns_name(&name),
+		Some(Protocol::Dns(name) | Protocol::Dns4(name) | Protocol::Dns6(name)) => {
+			is_valid_dns_name(&name)
+		},
 		_ => false,
 	};
 	if !host || !matches!(parts.next(), Some(Protocol::Tcp(port)) if port != 0) {
@@ -690,9 +600,13 @@ fn has_bootnode_shape(addr: &Multiaddr, peer_id_required: bool) -> bool {
 		next = parts.next();
 	}
 	match next {
-		Some(Protocol::P2p(multihash)) =>
-			PeerId::from_multihash(multihash).ok().and_then(|id| id.into_ed25519()).is_some() &&
-				parts.next().is_none(),
+		Some(Protocol::P2p(multihash)) => {
+			PeerId::from_multihash(multihash)
+				.ok()
+				.and_then(|id| id.into_ed25519())
+				.is_some() &&
+				parts.next().is_none()
+		},
 		None => !peer_id_required,
 		_ => false,
 	}
@@ -708,7 +622,10 @@ fn is_valid_dns_name(name: &str) -> bool {
 	};
 	name.len() <= MAX_DNS_LEN &&
 		name.split('.').all(label_is_valid) &&
-		!name.rsplit('.').next().is_some_and(|last| last.eq_ignore_ascii_case("localhost")) &&
+		!name
+			.rsplit('.')
+			.next()
+			.is_some_and(|last| last.eq_ignore_ascii_case("localhost")) &&
 		name.parse::<std::net::Ipv4Addr>().is_err()
 }
 
@@ -739,14 +656,14 @@ async fn until(at: Option<Instant>) {
 	}
 }
 
-/// Act on the `current` published value and then on each of `values`, while discovering the
-/// para's peers on the DHT the latest record names. Returns when `values` ends.
+/// Act on the `current` record and then on each of `records`, `None` clearing it, while
+/// discovering the para's peers on the DHT the latest record names. Returns when `records` ends.
 /// `peers` outlives evictions from the routing table, changes of DHT and this run, for the
 /// messaging layer; its para and `allow_private_ip` are the run's.
 pub(crate) async fn discover(
 	peers: Peers,
-	current: Option<Vec<u8>>,
-	mut values: impl Stream<Item = Option<Vec<u8>>> + Unpin,
+	current: Option<BootnodeRecord>,
+	mut records: impl Stream<Item = Option<BootnodeRecord>> + Unpin,
 	kademlia: impl Join,
 	local: impl NetworkStateInfo,
 	queries: Arc<Semaphore>,
@@ -758,20 +675,20 @@ pub(crate) async fn discover(
 	let mut dht = None;
 	let mut rejoins = Rejoins::default();
 	rejoins.admit(&dht, &current, Instant::now());
-	on_value(&mut dht, &kademlia, &peers, para_id, allow_private_ip, current).await;
+	on_record(&mut dht, &kademlia, &peers, para_id, allow_private_ip, current).await;
 
 	let mut discovery = tokio::time::interval(DISCOVERY_INTERVAL);
 	// A DHT opened late is queried once, not once for every interval it missed.
 	discovery.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 	loop {
-		let value = tokio::select! {
-			value = values.next() => {
-				let Some(value) = value else { break };
-				if !rejoins.admit(&dht, &value, Instant::now()) {
+		let record = tokio::select! {
+			record = records.next() => {
+				let Some(record) = record else { break };
+				if !rejoins.admit(&dht, &record, Instant::now()) {
 					tracing::info!(target: LOG_TARGET, para_id, "Joining the para's DHT later: the last join was too recent.");
 					continue;
 				}
-				value
+				record
 			},
 			_ = until(rejoins.due()) => match rejoins.take(Instant::now()) {
 				Some(pending) => Some(pending),
@@ -817,28 +734,27 @@ pub(crate) async fn discover(
 				continue;
 			},
 		};
-		if on_value(&mut dht, &kademlia, &peers, para_id, allow_private_ip, value).await {
+		if on_record(&mut dht, &kademlia, &peers, para_id, allow_private_ip, record).await {
 			discovery.reset_immediately();
 		}
 	}
 }
 
-/// Seed `dht` with the record in `value`, opening an instance first if the record names a DHT
-/// `dht` is not on, and make the record's nodes the bootnodes in `peers`. A cleared record closes
-/// the instance and forgets the para's peers, except the banned ones. A value that does not
-/// decode or has an invalid fork id, or an instance that cannot be opened, leaves both as they
-/// are. Returns whether an instance was opened.
-async fn on_value(
+/// Seed `dht` with `record`, opening an instance first if the record names a DHT `dht` is not
+/// on, and make the record's nodes the bootnodes in `peers`. A cleared record closes the instance
+/// and forgets the para's peers, except the banned ones. An instance that cannot be opened leaves
+/// `dht` as it is. Returns whether an instance was opened.
+async fn on_record(
 	dht: &mut Option<Dht>,
 	kademlia: &impl Join,
 	peers: &Peers,
 	para_id: u32,
 	allow_private_ip: bool,
-	value: Option<Vec<u8>>,
+	record: Option<BootnodeRecord>,
 ) -> bool {
-	let record = match decode(value.as_deref()) {
-		Ok(Some(record)) => record,
-		Ok(None) => {
+	let record = match record {
+		Some(record) => record,
+		None => {
 			if let Some(previous) = dht.take() {
 				tracing::info!(target: LOG_TARGET, para_id, "The para cleared its bootnodes; left its DHT.");
 				// Waits until the instance has released its protocol names, so that a record
@@ -848,18 +764,11 @@ async fn on_value(
 			peers.lock().clear();
 			return false;
 		},
-		Err(error) => {
-			tracing::warn!(target: LOG_TARGET, para_id, ?error, "The para's bootnode record does not decode; keeping the DHT as it is.");
-			return false;
-		},
 	};
-	if !is_valid_fork_id(&record.fork_id) {
-		tracing::warn!(target: LOG_TARGET, para_id, fork_id = ?record.fork_id, "The para's bootnode record has an invalid fork id; keeping the DHT as it is.");
-		return false;
-	}
 	let mut opened = false;
 	if !dht.as_ref().is_some_and(|dht| dht.serves(&record)) {
-		let fork_id = core::str::from_utf8(&record.fork_id).expect("a valid fork id is ASCII; qed");
+		let fork_id = core::str::from_utf8(&record.fork_id)
+			.expect("relay_peers checks a fork id is ASCII; qed");
 		let fork_id = Some(fork_id).filter(|id| !id.is_empty());
 		match kademlia.join(&record.genesis, fork_id, allow_private_ip).await {
 			Some(handle) => {
@@ -900,18 +809,17 @@ mod tests {
 
 	/// [`super::discover`] into a record of its own, as the tests ran it before it took one.
 	async fn discover(
-		current: Option<Vec<u8>>,
-		values: impl Stream<Item = Option<Vec<u8>>> + Unpin,
+		current: Option<BootnodeRecord>,
+		records: impl Stream<Item = Option<BootnodeRecord>> + Unpin,
 		para_id: u32,
 		allow_private_ip: bool,
 		kademlia: impl Join,
 		local: impl NetworkStateInfo,
 		queries: Arc<Semaphore>,
 	) {
-		let peers = Peers::new(para_id, allow_private_ip, local.local_peer_id(), true);
-		super::discover(peers, current, values, kademlia, local, queries).await
+		let peers = Peers::new(para_id, allow_private_ip, local.local_peer_id());
+		super::discover(peers, current, records, kademlia, local, queries).await
 	}
-	use codec::Encode;
 	use sp_core::{ed25519, Pair as _};
 
 	fn peer(seed: u32) -> PeerId {
@@ -959,11 +867,11 @@ mod tests {
 	}
 
 	fn address_record(allow_private_ip: bool) -> AddressRecord {
-		AddressRecord::new(0, allow_private_ip, ours(), true)
+		AddressRecord::new(0, allow_private_ip, ours())
 	}
 
 	fn shared_peers() -> Peers {
-		Peers::new(0, false, ours(), true)
+		Peers::new(0, false, ours())
 	}
 
 	fn address(seed: u32, addr: &str) -> Multiaddr {
@@ -972,32 +880,61 @@ mod tests {
 			.expect("the test's addresses parse; qed")
 	}
 
-	fn record_of(addresses: Vec<Vec<u8>>) -> BootnodeRecord {
+	fn record_of(addresses: Vec<Multiaddr>) -> BootnodeRecord {
 		BootnodeRecord { genesis: [1; 32], fork_id: Default::default(), addresses }
 	}
 
 	fn record(addresses: &[(u32, &str)]) -> BootnodeRecord {
-		record_of(addresses.iter().map(|(seed, addr)| address(*seed, addr).to_vec()).collect())
+		record_of(addresses.iter().map(|(seed, addr)| address(*seed, addr)).collect())
 	}
 
+	/// Any provider can name a bootnode, so its addresses are not trusted to be usable.
 	#[test]
-	fn a_value_that_is_no_record_is_an_error() {
-		assert_eq!(decode(None), Ok(None));
-		assert!(decode(Some(&[0x04, 0xff])).is_err());
-		let mut trailing = record(&[(1, "/ip4/8.8.8.8/tcp/1")]).encode();
-		trailing.push(0);
-		assert!(decode(Some(&trailing)).is_err());
-	}
-
-	/// The other para's runtime is not ours, so what it publishes is not trusted to be usable.
-	#[test]
-	fn addresses_the_pallet_would_reject_are_skipped() {
-		let no_peer = "/ip4/8.8.8.8/tcp/1".parse::<Multiaddr>().unwrap().to_vec();
-		let udp = address(2, "/ip4/8.8.8.8/udp/1/quic-v1").to_vec();
+	fn addresses_without_a_bootnodes_shape_are_skipped() {
+		let no_peer = "/ip4/8.8.8.8/tcp/1".parse::<Multiaddr>().unwrap();
+		let udp = address(2, "/ip4/8.8.8.8/udp/1/quic-v1");
 		let good = address(4, "/ip4/8.8.8.8/tcp/1");
-		let record = record_of(vec![no_peer, vec![0xff, 0xff], udp, good.to_vec()]);
+		let record = record_of(vec![no_peer, udp, good.clone()]);
 
 		assert_eq!(seeds(&record, true, &ours()), vec![(peer(4), good)]);
+	}
+
+	#[test]
+	fn a_bootnodes_shape_is_a_host_a_tcp_port_maybe_websocket_and_an_ed25519_peer() {
+		let shape = |addr: &str, peer_id_required| {
+			has_bootnode_shape(
+				&addr.parse().expect("the test's addresses parse; qed"),
+				peer_id_required,
+			)
+		};
+		let p2p = format!("/p2p/{}", peer(1));
+		for accepted in [
+			"/ip4/127.0.0.1/tcp/30333",
+			"/ip4/10.0.0.1/tcp/30333/ws",
+			"/ip6/::1/tcp/65535/wss",
+			"/dns/boot.example.org/tcp/30333",
+			"/dns4/boot.example.org/tcp/30333/ws",
+			"/dns6/boot-1.example.org/tcp/30333/wss",
+		] {
+			assert!(shape(&format!("{accepted}{p2p}"), true), "{accepted}");
+			assert!(shape(accepted, false), "{accepted} without a peer id");
+			assert!(!shape(accepted, true), "{accepted} needs a peer id");
+		}
+		for rejected in [
+			"/ip4/8.8.8.8/tcp/0",
+			"/ip4/8.8.8.8/udp/1",
+			"/ip4/8.8.8.8/tcp/1/tls/ws",
+			"/tcp/1",
+			"/dns/localhost/tcp/1",
+			"/dns/boot.localhost/tcp/1",
+			"/dns/8.8.8.8/tcp/1",
+			"/dns/-boot.example.org/tcp/1",
+		] {
+			assert!(!shape(&format!("{rejected}{p2p}"), true), "{rejected}");
+		}
+		let rsa = "/p2p/QmYyQSo1c1Ym7orWxLYvCrM2EmxFTANf8wXmmE7DWjhx5N";
+		assert!(!shape(&format!("/ip4/8.8.8.8/tcp/1{rsa}"), true), "an RSA peer id");
+		assert!(!shape(&format!("/ip4/8.8.8.8/tcp/1{p2p}/ws"), true), "nothing after the peer id");
 	}
 
 	#[test]
@@ -1034,14 +971,14 @@ mod tests {
 		(config, kademlia)
 	}
 
-	/// Garbage and a cleared record open no instance, so this run reaches the end of the stream
-	/// although opening one would wait forever.
+	/// A cleared record opens no instance, so this run reaches the end of the stream although
+	/// opening one would wait forever.
 	#[tokio::test]
-	async fn garbage_and_cleared_values_open_no_dht() {
+	async fn a_cleared_record_opens_no_dht() {
 		let (_config, kademlia) = kademlia();
-		let values = futures::stream::iter([None, Some(vec![0x04, 0xff])]);
+		let records = futures::stream::iter([None]);
 
-		let run = discover(Some(vec![0xff]), values, 0, true, kademlia, Local, discovery_queries());
+		let run = discover(None, records, 0, true, kademlia, Local, discovery_queries());
 		tokio::time::timeout(Duration::from_secs(5), run)
 			.await
 			.expect("no instance is opened");
@@ -1054,9 +991,9 @@ mod tests {
 	async fn a_record_whose_dht_cannot_be_joined_still_gives_its_bootnodes() {
 		let (config, kademlia) = kademlia();
 		drop(config);
-		let record = record(&[(1, "/ip4/8.8.8.8/tcp/1"), (2, "/ip4/8.8.4.4/tcp/2")]).encode();
+		let record = record(&[(1, "/ip4/8.8.8.8/tcp/1"), (2, "/ip4/8.8.4.4/tcp/2")]);
 		let values = futures::stream::iter([Some(record.clone())]);
-		let peers = Peers::new(0, true, ours(), true);
+		let peers = Peers::new(0, true, ours());
 
 		let run = super::discover(
 			peers.clone(),
@@ -1149,7 +1086,7 @@ mod tests {
 		let mut record = full(false);
 		record.report(peer(10), Outcome::Success);
 		report(&mut record, peer(11), Outcome::RequestFailed, FAILURES_TO_REMOVE);
-		report(&mut record, peer(12), Outcome::DialFailed, FAILURES_TO_REMOVE);
+		report(&mut record, peer(12), Outcome::RequestFailed, FAILURES_TO_REMOVE);
 		let peers = ids(&record);
 		assert_eq!(peers.len(), MAX_DISCOVERED_PEERS - 2);
 		assert!(peers.contains(&peer(10)));
@@ -1159,12 +1096,6 @@ mod tests {
 		// A removed peer comes back when found again.
 		assert!(record.found(peer(11), [at(1)]));
 		assert!(!record.found(peer(12), [at(1)]), "the record is full again");
-
-		// Failures of a bootnode leave it in place.
-		record.set_bootnodes(vec![(peer(1), address(1, "/ip4/8.8.8.8/tcp/1"))]);
-		report(&mut record, peer(1), Outcome::RequestFailed, FAILURES_TO_REMOVE);
-		report(&mut record, peer(1), Outcome::DialFailed, FAILURES_TO_REMOVE);
-		assert_eq!(ids(&record)[0], peer(1));
 	}
 
 	#[test]
@@ -1175,10 +1106,9 @@ mod tests {
 		assert_eq!(ids(&record), vec![peer(10)], "one failure short");
 
 		record.report(peer(10), Outcome::Success);
-		report(&mut record, peer(10), Outcome::DialFailed, FAILURES_TO_REMOVE - 1);
+		report(&mut record, peer(10), Outcome::RequestFailed, FAILURES_TO_REMOVE - 1);
 		assert_eq!(ids(&record), vec![peer(10)], "the success started the count over");
 
-		// Both kinds of failure count toward the same run.
 		record.report(peer(10), Outcome::RequestFailed);
 		assert_eq!(ids(&record), vec![]);
 	}
@@ -1195,17 +1125,10 @@ mod tests {
 		assert!(!record.found(peer(10), [at(1)]), "even into a free slot");
 
 		// A peer that has already left the record is banned too.
-		report(&mut record, peer(11), Outcome::DialFailed, FAILURES_TO_REMOVE);
+		report(&mut record, peer(11), Outcome::RequestFailed, FAILURES_TO_REMOVE);
 		assert!(!ids(&record).contains(&peer(11)));
 		record.report(peer(11), Outcome::Garbage);
 		assert!(!record.found(peer(11), [at(1)]), "a former peer that returned garbage");
-
-		// A bootnode that returns garbage is not banned.
-		record.set_bootnodes(vec![(peer(1), address(1, "/ip4/8.8.8.8/tcp/1"))]);
-		record.report(peer(1), Outcome::Garbage);
-		assert_eq!(ids(&record)[0], peer(1));
-		record.set_bootnodes(Vec::new());
-		assert!(record.found(peer(1), [at(1)]));
 	}
 
 	#[test]
@@ -1294,14 +1217,9 @@ mod tests {
 		assert_eq!((banned.order.len(), banned.set.len()), (MAX_BANNED, MAX_BANNED));
 	}
 
-	/// A record whose bootnodes any provider can name, as on the relay chain DHT.
-	fn untrusted() -> AddressRecord {
-		AddressRecord::new(0, false, ours(), false)
-	}
-
 	#[test]
-	fn an_untrusted_bootnode_that_returns_garbage_is_banned_and_not_listed_again() {
-		let mut record = untrusted();
+	fn a_bootnode_that_returns_garbage_is_banned_and_not_listed_again() {
+		let mut record = address_record(false);
 		let seeds = vec![
 			(peer(1), address(1, "/ip4/8.8.8.8/tcp/1")),
 			(peer(2), address(2, "/ip4/8.8.8.8/tcp/2")),
@@ -1322,8 +1240,8 @@ mod tests {
 	}
 
 	#[test]
-	fn an_untrusted_bootnode_that_fails_too_often_is_removed_until_listed_again() {
-		let mut record = untrusted();
+	fn a_bootnode_that_fails_too_often_is_removed_until_listed_again() {
+		let mut record = address_record(false);
 		let seeds = vec![
 			(peer(1), address(1, "/ip4/8.8.8.8/tcp/1")),
 			(peer(2), address(2, "/ip4/8.8.8.8/tcp/2")),
@@ -1336,7 +1254,7 @@ mod tests {
 
 		// A record that lists it again keeps its failures.
 		record.set_bootnodes(seeds.clone());
-		record.report(peer(1), Outcome::DialFailed);
+		record.report(peer(1), Outcome::RequestFailed);
 		assert_eq!(ids(&record), vec![peer(2)]);
 
 		// It is not banned: a record lists it again, or the DHT finds it.
@@ -1348,8 +1266,8 @@ mod tests {
 	}
 
 	#[test]
-	fn untrusted_bootnodes_are_kept_apart_from_the_discovered_peers() {
-		let mut record = untrusted();
+	fn bootnodes_are_kept_apart_from_the_discovered_peers() {
+		let mut record = address_record(false);
 		for seed in 10..10 + MAX_DISCOVERED_PEERS as u32 {
 			assert!(record.found(peer(seed), [at(1)]));
 		}
@@ -1359,37 +1277,6 @@ mod tests {
 		assert_eq!(ids(&record).len(), MAX_BOOTNODES + MAX_DISCOVERED_PEERS);
 		assert_eq!(record.bootnodes.len(), MAX_BOOTNODES);
 		assert_eq!(record.discovered.len(), MAX_DISCOVERED_PEERS);
-	}
-
-	#[test]
-	fn a_trusted_bootnode_stays_whatever_it_returns() {
-		let mut record = address_record(false);
-		let seeds = vec![(peer(1), address(1, "/ip4/8.8.8.8/tcp/1"))];
-		record.set_bootnodes(seeds.clone());
-		report(&mut record, peer(1), Outcome::RequestFailed, FAILURES_TO_REMOVE);
-		record.report(peer(1), Outcome::Garbage);
-		assert_eq!(ids(&record), vec![peer(1)]);
-		record.discovered.push(Discovered {
-			peer_id: peer(2),
-			addresses: vec![at(1)],
-			failures: 0,
-		});
-		record.report(peer(2), Outcome::Garbage);
-		assert_eq!(record.unbanned(vec![(peer(2), at(1))]).len(), 1, "a trusted record skips none");
-	}
-
-	#[test]
-	fn a_bootnode_forgotten_by_the_latest_clear_is_not_banned() {
-		let mut record = address_record(false);
-		record.set_bootnodes(vec![(peer(1), address(1, "/ip4/8.8.8.8/tcp/1"))]);
-		record.clear();
-		record.report(peer(1), Outcome::Garbage);
-		assert!(record.found(peer(1), [at(1)]));
-
-		// Only until the next clear, which forgets no bootnode.
-		record.clear();
-		record.report(peer(1), Outcome::Garbage);
-		assert!(!record.found(peer(1), [at(1)]));
 	}
 
 	#[test]
@@ -1451,7 +1338,7 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn an_instance_that_ended_is_dropped_and_the_next_record_joins_again() {
 		let joined = Joined::default();
-		let published = record(&[(1, "/ip4/8.8.8.8/tcp/1")]).encode();
+		let published = record(&[(1, "/ip4/8.8.8.8/tcp/1")]);
 		let again = published.clone();
 		let values = Box::pin(
 			futures::stream::once(async move {
@@ -1470,49 +1357,24 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn a_record_with_an_invalid_fork_id_is_skipped() {
-		let joined = Joined::default();
-		let peers = shared_peers();
-		let mut dht = None;
-		let with_fork_id = |fork_id: &[u8]| {
-			let fork_id = fork_id.to_vec().try_into().expect("a short fork id; qed");
-			BootnodeRecord { fork_id, ..record(&[(1, "/ip4/8.8.8.8/tcp/1")]) }.encode()
-		};
-		for invalid in [&b"a/b"[..], &[0xff], b"a.b"] {
-			let value = Some(with_fork_id(invalid));
-			assert!(!on_value(&mut dht, &joined, &peers, 0, false, value).await);
-		}
-		assert!(dht.is_none());
-		assert_eq!(peers.peers(), vec![]);
-		assert_eq!(joins(&joined), vec![]);
-
-		let valid = Some(with_fork_id(b"fork-1_a"));
-		assert!(on_value(&mut dht, &joined, &peers, 0, false, valid).await);
-		// An invalid one later leaves the DHT as it is.
-		assert!(!on_value(&mut dht, &joined, &peers, 0, false, Some(with_fork_id(b"a/b"))).await);
-		assert_eq!(joins(&joined), vec![([1; 32], Some("fork-1_a".into()))]);
-		assert!(dht.is_some());
-	}
-
-	#[tokio::test]
 	async fn a_cleared_record_closes_the_dht_and_forgets_the_peers() {
 		let joined = Joined::default();
 		let peers = shared_peers();
 		let mut dht = None;
 		let published = record(&[(1, "/ip4/8.8.8.8/tcp/1")]);
-		on_value(&mut dht, &joined, &peers, 0, false, Some(published.encode())).await;
+		on_record(&mut dht, &joined, &peers, 0, false, Some(published.clone())).await;
 		peers.lock().found(peer(10), [at(1)]);
 		peers.lock().found(peer(11), [at(2)]);
 		peers.report(peer(11), Outcome::Garbage);
 
-		on_value(&mut dht, &joined, &peers, 0, false, None).await;
+		on_record(&mut dht, &joined, &peers, 0, false, None).await;
 		assert!(dht.is_none());
 		assert_eq!(peers.peers(), vec![]);
 		// A banned peer stays banned.
 		assert!(!peers.lock().found(peer(11), [at(2)]));
 
 		// Published again on the same DHT, the record opens a new instance.
-		on_value(&mut dht, &joined, &peers, 0, false, Some(published.encode())).await;
+		on_record(&mut dht, &joined, &peers, 0, false, Some(published.clone())).await;
 		let joined = joins(&joined);
 		assert_eq!(joined, vec![([1; 32], None), ([1; 32], None)]);
 		assert!(dht.is_some_and(|dht| dht.serves(&published)));
@@ -1525,12 +1387,12 @@ mod tests {
 		let peers = shared_peers();
 		let mut dht = None;
 		let first = record(&[(1, "/ip4/8.8.8.8/tcp/1")]);
-		on_value(&mut dht, &joined, &peers, 0, false, Some(first.encode())).await;
+		on_record(&mut dht, &joined, &peers, 0, false, Some(first.clone())).await;
 		peers.lock().found(peer(10), [at(1)]);
 
-		let fork_id = b"fork".to_vec().try_into().expect("a short fork id; qed");
+		let fork_id = b"fork".to_vec();
 		let second = BootnodeRecord { fork_id, ..record(&[(2, "/ip4/8.8.8.8/tcp/2")]) };
-		on_value(&mut dht, &joined, &peers, 0, false, Some(second.encode())).await;
+		on_record(&mut dht, &joined, &peers, 0, false, Some(second.clone())).await;
 
 		let joined = joins(&joined);
 		assert_eq!(joined, vec![([1; 32], None), ([1; 32], Some("fork".into()))]);
@@ -1542,7 +1404,7 @@ mod tests {
 
 		// Reports through the shared handle reach the record.
 		for _ in 0..FAILURES_TO_REMOVE {
-			peers.report(peer(10), Outcome::DialFailed);
+			peers.report(peer(10), Outcome::RequestFailed);
 		}
 		assert_eq!(peers.peers().len(), 1);
 	}
@@ -1550,7 +1412,7 @@ mod tests {
 	#[test]
 	fn our_own_peer_is_never_a_bootnode_or_discovered() {
 		let own = at(1).with(Protocol::P2p(ours().into()));
-		let record = record_of(vec![own.to_vec(), address(1, "/ip4/8.8.8.8/tcp/1").to_vec()]);
+		let record = record_of(vec![own.clone(), address(1, "/ip4/8.8.8.8/tcp/1")]);
 		assert_eq!(
 			seeds(&record, false, &ours()),
 			vec![(peer(1), address(1, "/ip4/8.8.8.8/tcp/1"))]
@@ -1627,20 +1489,19 @@ mod tests {
 		let mut dht = None;
 		let mut rejoins = Rejoins::default();
 		let start = Instant::now();
-		let first = Some(record(&[(1, "/ip4/8.8.8.8/tcp/1")]).encode());
+		let first = Some(record(&[(1, "/ip4/8.8.8.8/tcp/1")]));
 		assert!(rejoins.admit(&dht, &first, start));
-		assert!(on_value(&mut dht, &joined, &peers, 0, false, first).await);
+		assert!(on_record(&mut dht, &joined, &peers, 0, false, first).await);
 
-		let reseed = Some(record(&[(2, "/ip4/8.8.8.8/tcp/2")]).encode());
+		let reseed = Some(record(&[(2, "/ip4/8.8.8.8/tcp/2")]));
 		assert!(rejoins.admit(&dht, &reseed, start + Duration::from_secs(1)), "the same DHT");
 		let other = |fork_id: &[u8]| {
-			let fork_id = fork_id.to_vec().try_into().expect("a short fork id; qed");
-			Some(BootnodeRecord { fork_id, ..record(&[(3, "/ip4/8.8.8.8/tcp/3")]) }.encode())
+			let fork_id = fork_id.to_vec();
+			Some(BootnodeRecord { fork_id, ..record(&[(3, "/ip4/8.8.8.8/tcp/3")]) })
 		};
 		assert!(!rejoins.admit(&dht, &other(b"a"), start + Duration::from_secs(2)));
 		assert!(!rejoins.admit(&dht, &other(b"b"), start + Duration::from_secs(3)));
-		assert!(rejoins.admit(&dht, &Some(vec![0xff]), start + Duration::from_secs(4)));
-		assert_eq!(rejoins.due(), Some(start + MIN_REJOIN_INTERVAL), "garbage leaves it waiting");
+		assert_eq!(rejoins.due(), Some(start + MIN_REJOIN_INTERVAL));
 		assert_eq!(rejoins.take(start + MIN_REJOIN_INTERVAL), other(b"b"), "the latest waits");
 		assert_eq!(rejoins.due(), None);
 
@@ -1658,8 +1519,8 @@ mod tests {
 		let joined = Joined::default();
 		let (sender, values) = futures::channel::mpsc::unbounded();
 		let with_fork_id = |fork_id: &[u8]| {
-			let fork_id = fork_id.to_vec().try_into().expect("a short fork id; qed");
-			Some(BootnodeRecord { fork_id, ..record(&[(1, "/ip4/8.8.8.8/tcp/1")]) }.encode())
+			let fork_id = fork_id.to_vec();
+			Some(BootnodeRecord { fork_id, ..record(&[(1, "/ip4/8.8.8.8/tcp/1")]) })
 		};
 		let second = Duration::from_secs(1);
 		let drive = async {

@@ -18,7 +18,7 @@
 //!
 //! On Polkadot no para publishes a bootnode record. This builds one per discovery round from the
 //! para's providers on the relay chain DHT ([`SourceDiscovery`]), and hands each change of it to
-//! [`para_peers::discover`], which joins the para's DHT as on JAM.
+//! [`para_peers::discover`], which joins the para's DHT.
 //!
 //! Nothing tells this node which genesis hash and fork id the para has, and every `/paranode`
 //! answer is untrusted. A record names the genesis hash and fork id most answering nodes agree on,
@@ -30,11 +30,10 @@
 //! peer is left, so that the removed nodes are tried again.
 //!
 //! [`RelayPeers`] follows the paras this node exchanges messages with. A para it stops following
-//! has its record cleared, which closes the instance and forgets the para's peers, as when a para
-//! on JAM clears its record; the peers it banned stay banned.
+//! has its record cleared, which closes the instance and forgets the para's peers; the peers it
+//! banned stay banned.
 
 use crate::common::para_peers::{self, BootnodeRecord, ForkId, Peers, MAX_BOOTNODES};
-use codec::Encode;
 use cumulus_client_bootnodes::{ParanodeAnswer, SourceDiscovery};
 use cumulus_primitives_core::ParaId;
 use cumulus_relay_chain_interface::RelayChainInterface;
@@ -63,11 +62,21 @@ const ROUND_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// The time between two rounds while the para has no usable record yet, or no peer left.
 const RETRY_INTERVAL: Duration = Duration::from_secs(30);
 
+/// The longest fork id accepted.
+const MAX_FORK_ID_LEN: usize = 32;
+
+/// Whether `fork_id` is at most [`MAX_FORK_ID_LEN`] long and holds only letters, digits, `-` and
+/// `_`, as a DHT's protocol name needs.
+fn is_valid_fork_id(fork_id: &[u8]) -> bool {
+	fork_id.len() <= MAX_FORK_ID_LEN &&
+		fork_id.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-' || *c == b'_')
+}
+
 /// The DHT a `/paranode` answer names, if the names are of a shape this node could join.
 fn dht_of(answer: &ParanodeAnswer) -> Option<([u8; 32], ForkId)> {
 	let genesis = answer.genesis_hash.as_slice().try_into().ok()?;
 	let fork_id = answer.fork_id.clone().unwrap_or_default().into_bytes();
-	if !para_peers::is_valid_fork_id(&fork_id) {
+	if !is_valid_fork_id(&fork_id) {
 		return None;
 	}
 	Some((genesis, fork_id))
@@ -75,7 +84,11 @@ fn dht_of(answer: &ParanodeAnswer) -> Option<([u8; 32], ForkId)> {
 
 /// `addr` of `peer_id` as a bootnode lists it, with `/p2p/<peer id>` at its end, if it has a
 /// bootnode's shape and names no other peer.
-fn bootnode_address(addr: &Multiaddr, peer_id: &PeerId, allow_private_ip: bool) -> Option<Vec<u8>> {
+fn bootnode_address(
+	addr: &Multiaddr,
+	peer_id: &PeerId,
+	allow_private_ip: bool,
+) -> Option<Multiaddr> {
 	let mut addr = addr.clone();
 	match addr.iter().last() {
 		Some(Protocol::P2p(named)) if PeerId::from_multihash(named).ok() != Some(*peer_id) => {
@@ -84,9 +97,8 @@ fn bootnode_address(addr: &Multiaddr, peer_id: &PeerId, allow_private_ip: bool) 
 		Some(Protocol::P2p(_)) => {},
 		_ => addr.push(Protocol::P2p((*peer_id).into())),
 	}
-	let bytes = addr.to_vec();
-	let (named, _) = para_peers::known_bootnode(&bytes, allow_private_ip)?;
-	(named == *peer_id).then_some(bytes)
+	let (named, addr) = para_peers::known_bootnode(&addr, allow_private_ip)?;
+	(named == *peer_id).then_some(addr)
 }
 
 /// The record a discovery round's `answers` make: the DHT most answering nodes name, and up to
@@ -97,7 +109,7 @@ pub(crate) fn record_from(
 	previous: Option<&BootnodeRecord>,
 	allow_private_ip: bool,
 ) -> Option<BootnodeRecord> {
-	let mut by_dht = BTreeMap::<([u8; 32], ForkId), Vec<(PeerId, Vec<Vec<u8>>)>>::new();
+	let mut by_dht = BTreeMap::<([u8; 32], ForkId), Vec<(PeerId, Vec<Multiaddr>)>>::new();
 	for answer in answers {
 		let Some(dht) = dht_of(answer) else {
 			log::debug!(target: LOG_TARGET, "Skipping node {}: unusable genesis hash or fork id", answer.peer_id);
@@ -153,11 +165,7 @@ pub(crate) fn record_from(
 			}
 		}
 	}
-	Some(BootnodeRecord {
-		genesis: chosen.0,
-		fork_id: chosen.1,
-		addresses,
-	})
+	Some(BootnodeRecord { genesis: chosen.0, fork_id: chosen.1, addresses })
 }
 
 /// What [`records`] waits on between rounds.
@@ -172,9 +180,10 @@ struct Rounds {
 	stopped: bool,
 }
 
-/// The values [`para_peers::discover`] follows for one para: each change of the record its rounds
-/// build, and once `stop` fires or is dropped a cleared record, after which the stream ends.
-fn records(rounds: Rounds) -> impl Stream<Item = Option<Vec<u8>>> + Unpin {
+/// The records [`para_peers::discover`] follows for one para: each change of the record its rounds
+/// build, and once `stop` fires or is dropped `None`, a cleared record, after which the stream
+/// ends.
+fn records(rounds: Rounds) -> impl Stream<Item = Option<BootnodeRecord>> + Unpin {
 	Box::pin(futures::stream::unfold(rounds, |mut rounds| async move {
 		if rounds.stopped {
 			return None;
@@ -236,9 +245,8 @@ fn records(rounds: Rounds) -> impl Stream<Item = Option<Vec<u8>>> + Unpin {
 				answers.len(),
 				record.addresses.len(),
 			);
-			let value = record.encode();
-			rounds.previous = Some(record);
-			return Some((Some(value), rounds));
+			rounds.previous = Some(record.clone());
+			return Some((Some(record), rounds));
 		}
 	}))
 }
@@ -318,7 +326,7 @@ impl RelayPeers {
 		for para in wanted {
 			let local = self.parachain_network.local_peer_id();
 			let entry = followed.entry(para).or_insert_with(|| Followed {
-				peers: Peers::new(para.into(), self.allow_private_ip, local, false),
+				peers: Peers::new(para.into(), self.allow_private_ip, local),
 				stop: None,
 			});
 			if entry.stop.is_some() {
@@ -348,7 +356,7 @@ impl RelayPeers {
 		let Some(discovery) = retrying(para, new, RETRY_INTERVAL, &mut stop).await else {
 			return;
 		};
-		let values = records(Rounds {
+		let records = records(Rounds {
 			discovery,
 			peers: peers.clone(),
 			local_para_peer: self.parachain_network.local_peer_id(),
@@ -361,7 +369,7 @@ impl RelayPeers {
 		para_peers::discover(
 			peers,
 			None,
-			values,
+			records,
 			self.kademlia.clone(),
 			self.parachain_network.clone(),
 			self.queries.clone(),
@@ -454,11 +462,21 @@ mod tests {
 		let mut peers = record
 			.addresses
 			.iter()
-			.filter_map(|addr| Multiaddr::try_from(addr.to_vec()).ok())
-			.filter_map(|addr| PeerId::try_from_multiaddr(&addr))
+			.filter_map(PeerId::try_from_multiaddr)
 			.collect::<Vec<_>>();
 		peers.dedup();
 		peers
+	}
+
+	#[test]
+	fn a_fork_id_is_short_and_only_letters_digits_dashes_and_underscores() {
+		assert!(is_valid_fork_id(b""));
+		assert!(is_valid_fork_id(b"fork-1_a"));
+		assert!(is_valid_fork_id(&[b'a'; MAX_FORK_ID_LEN]));
+		assert!(!is_valid_fork_id(&[b'a'; MAX_FORK_ID_LEN + 1]));
+		for invalid in [&b"a/b"[..], &[0xff], b"a.b"] {
+			assert!(!is_valid_fork_id(invalid), "{invalid:?}");
+		}
 	}
 
 	#[test]
@@ -510,8 +528,7 @@ mod tests {
 		)];
 		let record = record_from(&answers, None, false).unwrap();
 		let expected = format!("/ip4/8.8.8.8/tcp/1/p2p/{node}").parse::<Multiaddr>().unwrap();
-		let listed = record.addresses.iter().map(|addr| addr.to_vec()).collect::<Vec<_>>();
-		assert_eq!(listed, vec![expected.to_vec()]);
+		assert_eq!(record.addresses, vec![expected]);
 
 		let with_private = record_from(&answers, None, true).unwrap();
 		assert_eq!(with_private.addresses.len(), 2);
@@ -563,9 +580,9 @@ mod tests {
 		assert_eq!(record.genesis, [2; 32], "a counts once");
 		let record = record_from(&answers[..3], None, false).unwrap();
 		assert_eq!(record.genesis, [1; 32], "the tie keeps the lowest");
-		let listed = record.addresses.iter().map(|addr| addr.to_vec()).collect::<Vec<_>>();
+		let listed = record.addresses.clone();
 		let expected = ["/ip4/6.6.6.6/tcp/1", "/ip4/8.8.8.8/tcp/1"]
-			.map(|addr| format!("{addr}/p2p/{a}").parse::<Multiaddr>().unwrap().to_vec());
+			.map(|addr| format!("{addr}/p2p/{a}").parse::<Multiaddr>().unwrap());
 		assert_eq!(listed, expected.to_vec());
 	}
 
