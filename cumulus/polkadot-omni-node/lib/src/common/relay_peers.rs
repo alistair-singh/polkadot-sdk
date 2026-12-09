@@ -33,13 +33,12 @@
 //! has its record cleared, which closes the instance and forgets the para's peers, as when a para
 //! on JAM clears its record; the peers it banned stay banned.
 
-use crate::common::para_peers::{self, Peers};
+use crate::common::para_peers::{self, BootnodeRecord, ForkId, Peers, MAX_BOOTNODES};
 use codec::Encode;
 use cumulus_client_bootnodes::{ParanodeAnswer, SourceDiscovery};
 use cumulus_primitives_core::ParaId;
 use cumulus_relay_chain_interface::RelayChainInterface;
 use futures::{channel::oneshot, FutureExt, Stream};
-use pallet_bootnodes::{BootnodeRecord, ForkId, MAX_BOOTNODES};
 use sc_network::{
 	config::ClientKademlia, multiaddr::Protocol, service::traits::NetworkService, Multiaddr, PeerId,
 };
@@ -68,10 +67,10 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(30);
 fn dht_of(answer: &ParanodeAnswer) -> Option<([u8; 32], ForkId)> {
 	let genesis = answer.genesis_hash.as_slice().try_into().ok()?;
 	let fork_id = answer.fork_id.clone().unwrap_or_default().into_bytes();
-	if !pallet_bootnodes::is_valid_fork_id(&fork_id) {
+	if !para_peers::is_valid_fork_id(&fork_id) {
 		return None;
 	}
-	Some((genesis, fork_id.try_into().ok()?))
+	Some((genesis, fork_id))
 }
 
 /// `addr` of `peer_id` as a bootnode lists it, with `/p2p/<peer id>` at its end, if it has a
@@ -146,18 +145,18 @@ pub(crate) fn record_from(
 	let deepest = nodes.iter().map(|(_, addresses)| addresses.len()).max().unwrap_or_default();
 	'fill: for depth in 0..deepest {
 		for (_, node_addresses) in &nodes {
-			if addresses.len() >= MAX_BOOTNODES as usize {
+			if addresses.len() >= MAX_BOOTNODES {
 				break 'fill;
 			}
 			if let Some(addr) = node_addresses.get(depth) {
-				addresses.push(addr.clone().try_into().ok()?);
+				addresses.push(addr.clone());
 			}
 		}
 	}
 	Some(BootnodeRecord {
 		genesis: chosen.0,
 		fork_id: chosen.1,
-		addresses: addresses.try_into().ok()?,
+		addresses,
 	})
 }
 
@@ -544,7 +543,7 @@ mod tests {
 			})
 			.collect::<Vec<_>>();
 		let record = record_from(&answers, None, false).unwrap();
-		assert_eq!(record.addresses.len(), MAX_BOOTNODES as usize);
+		assert_eq!(record.addresses.len(), MAX_BOOTNODES);
 		let mut peers = peers_of(&record);
 		peers.sort();
 		peers.dedup();

@@ -36,7 +36,6 @@ tracing = { workspace = true, default-features = true }
 frame-metadata = { workspace = true, default-features = true }
 jsonrpsee = { features = ["server"], workspace = true }
 # The bootnode record a para's DHT is named by, and the checks on its addresses.
-pallet-bootnodes = { workspace = true, default-features = true }
 parachains-common-types = { workspace = true, default-features = true }
 scale-info = { workspace = true }
 subxt-metadata = { workspace = true, default-features = true }

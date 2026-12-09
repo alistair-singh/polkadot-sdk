@@ -36,15 +36,14 @@
 //! kept apart from them.
 //!
 //! The record's source is not trusted, so this skips what it could not use: a record whose fork
-//! id [`pallet_bootnodes::is_valid_fork_id`] rejects, an address
-//! [`pallet_bootnodes::multiaddr::validate`] rejects, and unless `--allow-private-ip` applies an
-//! address with a non-global IP. An address a DHT reports for a peer must have the same shape,
+//! id [`is_valid_fork_id`] rejects, an address without a bootnode's shape
+//! ([`has_bootnode_shape`]), and unless `--allow-private-ip` applies an address with a non-global
+//! IP. An address a DHT reports for a peer must have the same shape,
 //! the `/p2p/<peer id>` being optional but, if there, that peer's.
 
-use codec::DecodeAll;
+use codec::{Decode, DecodeAll, Encode};
 use futures::{Stream, StreamExt};
 use ip_network::IpNetwork;
-use pallet_bootnodes::{BootnodeRecord, ForkId};
 use sc_network::{
 	config::{ClientKademlia, Litep2pKademliaEvent, Litep2pKademliaHandle, Litep2pKademliaQueryId},
 	multiaddr::Protocol,
@@ -76,7 +75,34 @@ const MAX_DISCOVERED_PEERS: usize = 20;
 const MAX_NEW_PEERS_PER_ROUND: usize = 5;
 
 /// The most bootnodes a record lists, and so the most seeded into a DHT.
-const MAX_BOOTNODES: usize = pallet_bootnodes::MAX_BOOTNODES as usize;
+pub(crate) const MAX_BOOTNODES: usize = 8;
+
+/// The longest fork id accepted.
+const MAX_FORK_ID_LEN: usize = 32;
+
+/// The longest DNS name accepted in a bootnode's address.
+const MAX_DNS_LEN: usize = 253;
+
+/// The fork id of a chain. Empty for a chain without one.
+pub(crate) type ForkId = Vec<u8>;
+
+/// A para's DHT and some of its nodes.
+#[derive(Encode, Decode, Clone, PartialEq, Eq, Debug)]
+pub(crate) struct BootnodeRecord {
+	/// Genesis hash of the chain.
+	pub genesis: [u8; 32],
+	/// Fork id of the chain.
+	pub fork_id: ForkId,
+	/// Each multiaddress in its binary form (`address.to_vec()`).
+	pub addresses: Vec<Vec<u8>>,
+}
+
+/// Whether `fork_id` is at most [`MAX_FORK_ID_LEN`] long and holds only letters, digits, `-` and
+/// `_`.
+pub(crate) fn is_valid_fork_id(fork_id: &[u8]) -> bool {
+	fork_id.len() <= MAX_FORK_ID_LEN &&
+		fork_id.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-' || *c == b'_')
+}
 
 /// The most addresses kept for a peer: as many as a record may list.
 const MAX_ADDRESSES_PER_PEER: usize = MAX_BOOTNODES;
@@ -543,7 +569,7 @@ enum Change {
 
 fn change(dht: &Option<Dht>, value: Option<&[u8]>) -> Change {
 	match decode(value) {
-		Ok(Some(record)) if !pallet_bootnodes::is_valid_fork_id(&record.fork_id) => Change::Skip,
+		Ok(Some(record)) if !is_valid_fork_id(&record.fork_id) => Change::Skip,
 		Ok(Some(record)) if !dht.as_ref().is_some_and(|dht| dht.serves(&record)) => Change::Join,
 		Ok(_) => Change::Update,
 		Err(_) => Change::Skip,
@@ -614,10 +640,6 @@ pub(crate) fn known_bootnode(
 	address: &[u8],
 	allow_private_ip: bool,
 ) -> Option<(PeerId, Multiaddr)> {
-	if let Err(error) = pallet_bootnodes::multiaddr::validate(address) {
-		tracing::debug!(target: LOG_TARGET, ?error, "Skipping a bootnode: its address is not one a bootnode may list.");
-		return None;
-	}
 	let addr = match Multiaddr::try_from(address.to_vec()) {
 		Ok(addr) => addr,
 		Err(error) => {
@@ -625,6 +647,10 @@ pub(crate) fn known_bootnode(
 			return None;
 		},
 	};
+	if !has_bootnode_shape(&addr, true) {
+		tracing::debug!(target: LOG_TARGET, %addr, "Skipping a bootnode: its address is not one a bootnode may list.");
+		return None;
+	}
 	if !allow_private_ip && !is_global(&addr) {
 		tracing::debug!(target: LOG_TARGET, %addr, "Skipping a bootnode: its address is not global.");
 		return None;
@@ -639,9 +665,51 @@ pub(crate) fn known_bootnode(
 /// Whether `addr`, reported for `peer_id`, has the shape of a bootnode's address with the
 /// `/p2p/<peer id>` optional, names no other peer, and unless `allow_private_ip` is global.
 fn is_dialable(addr: &Multiaddr, peer_id: &PeerId, allow_private_ip: bool) -> bool {
-	pallet_bootnodes::multiaddr::validate_without_peer_id(&addr.to_vec()).is_ok() &&
+	has_bootnode_shape(addr, false) &&
 		PeerId::try_from_multiaddr(addr).is_none_or(|named| named == *peer_id) &&
 		(allow_private_ip || is_global(addr))
+}
+
+/// Whether `addr` is `/(ip4|ip6|dns|dns4|dns6)/<host>/tcp/<port>[/ws|/wss]/p2p/<peer id>`, with a
+/// port other than 0, a DNS host that is a valid name and neither `localhost` nor an IP address,
+/// and an Ed25519 peer id. Unless `peer_id_required`, the `/p2p/<peer id>` may be left out, as in
+/// the addresses a DHT reports for a peer.
+fn has_bootnode_shape(addr: &Multiaddr, peer_id_required: bool) -> bool {
+	let mut parts = addr.iter();
+	let host = match parts.next() {
+		Some(Protocol::Ip4(_) | Protocol::Ip6(_)) => true,
+		Some(Protocol::Dns(name) | Protocol::Dns4(name) | Protocol::Dns6(name)) =>
+			is_valid_dns_name(&name),
+		_ => false,
+	};
+	if !host || !matches!(parts.next(), Some(Protocol::Tcp(port)) if port != 0) {
+		return false;
+	}
+	let mut next = parts.next();
+	if matches!(&next, Some(Protocol::Ws(path) | Protocol::Wss(path)) if path == "/") {
+		next = parts.next();
+	}
+	match next {
+		Some(Protocol::P2p(multihash)) =>
+			PeerId::from_multihash(multihash).ok().and_then(|id| id.into_ed25519()).is_some() &&
+				parts.next().is_none(),
+		None => !peer_id_required,
+		_ => false,
+	}
+}
+
+/// Whether `name` is a valid DNS name, and neither `localhost` nor an IPv4 address.
+fn is_valid_dns_name(name: &str) -> bool {
+	let label_is_valid = |label: &str| {
+		(1..=63).contains(&label.len()) &&
+			label.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') &&
+			!label.starts_with('-') &&
+			!label.ends_with('-')
+	};
+	name.len() <= MAX_DNS_LEN &&
+		name.split('.').all(label_is_valid) &&
+		!name.rsplit('.').next().is_some_and(|last| last.eq_ignore_ascii_case("localhost")) &&
+		name.parse::<std::net::Ipv4Addr>().is_err()
 }
 
 /// Whether the host `addr` starts with is a global IP or a DNS name. An address that starts with
@@ -785,7 +853,7 @@ async fn on_value(
 			return false;
 		},
 	};
-	if !pallet_bootnodes::is_valid_fork_id(&record.fork_id) {
+	if !is_valid_fork_id(&record.fork_id) {
 		tracing::warn!(target: LOG_TARGET, para_id, fork_id = ?record.fork_id, "The para's bootnode record has an invalid fork id; keeping the DHT as it is.");
 		return false;
 	}
@@ -905,12 +973,6 @@ mod tests {
 	}
 
 	fn record_of(addresses: Vec<Vec<u8>>) -> BootnodeRecord {
-		let addresses = addresses
-			.into_iter()
-			.map(|address| address.try_into().expect("the test's addresses are short; qed"))
-			.collect::<Vec<_>>()
-			.try_into()
-			.expect("the tests list few addresses; qed");
 		BootnodeRecord { genesis: [1; 32], fork_id: Default::default(), addresses }
 	}
 
