@@ -47,6 +47,10 @@ pub enum Outcome {
 	Bad,
 	/// The peer refused, with a [`FetchError`], a request another peer then served.
 	Refused,
+	/// The peer refused, with a [`FetchError`], a request no peer served. Some refusals are
+	/// expected, e.g. of a root too new for every peer, so this alone is no failure; but a peer
+	/// that only ever refuses serves nothing.
+	Declined,
 }
 
 /// How a request reaches a source's collators.
@@ -230,6 +234,9 @@ pub async fn fetch<T: Transport + ?Sized>(
 				transport.report(source, peer, Outcome::Bad);
 			},
 		}
+	}
+	for (refused, _) in &refusals {
+		transport.report(source, *refused, Outcome::Declined);
 	}
 	Err(RequestError::Unserved { refusals })
 }

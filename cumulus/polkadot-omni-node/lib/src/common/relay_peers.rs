@@ -16,26 +16,27 @@
 
 //! The peers of other paras, found through the relay chain DHT (RFC-0008).
 //!
-//! On Polkadot no para publishes a bootnode record. This builds one per discovery round from the
-//! para's providers on the relay chain DHT ([`SourceDiscovery`]), and hands each change of it to
+//! No para publishes a bootnode record. This builds one per discovery round from the para's
+//! providers on the relay chain DHT ([`SourceDiscovery`]), and hands each change of it to
 //! [`para_peers::discover`], which joins the para's DHT.
 //!
 //! Nothing tells this node which genesis hash and fork id the para has, and every `/paranode`
 //! answer is untrusted. A record names the genesis hash and fork id most answering nodes agree on,
 //! and lists only those nodes. Lying providers can at worst lead this node to another DHT, or name
 //! nodes that do not serve, which costs liveness: every message fetched from a peer is checked
-//! against the para's root on the relay chain. The record is not trusted, so its nodes get the
-//! rules of the peers found on the para's DHT: one whose data fails the check is banned, and one
-//! that fails too often is removed. A record that has not changed is handed over again once no
-//! peer is left, so that the removed nodes are tried again.
+//! against the para's root on the relay chain. The record's nodes get the rules of the peers
+//! found on the para's DHT. A record that has not changed is handed over again once no peer is
+//! left, so that the removed nodes are tried again.
 //!
 //! [`RelayPeers`] follows the paras this node exchanges messages with. A para it stops following
 //! has its record cleared, which closes the instance and forgets the para's peers; the peers it
 //! banned stay banned.
 
-use crate::common::para_peers::{self, BootnodeRecord, ForkId, Peers, MAX_BOOTNODES};
+use crate::common::para_peers::{
+	self, BootnodeRecord, ForkId, Peers, MAX_ADDRESSES_PER_PEER, MAX_BOOTNODES,
+};
 use cumulus_client_bootnodes::{ParanodeAnswer, SourceDiscovery};
-use cumulus_primitives_core::ParaId;
+use cumulus_primitives_core::{relay_chain::Hash as RelayHash, ParaId};
 use cumulus_relay_chain_interface::RelayChainInterface;
 use futures::{channel::oneshot, FutureExt, Stream};
 use sc_network::{
@@ -44,11 +45,9 @@ use sc_network::{
 use sc_service::SpawnTaskHandle;
 use std::{
 	collections::{BTreeMap, BTreeSet},
-	future::Future,
 	sync::Arc,
 	time::Duration,
 };
-use tokio::sync::Semaphore;
 
 const LOG_TARGET: &str = "relay-peers";
 
@@ -82,27 +81,21 @@ fn dht_of(answer: &ParanodeAnswer) -> Option<([u8; 32], ForkId)> {
 	Some((genesis, fork_id))
 }
 
-/// `addr` of `peer_id` as a bootnode lists it, with `/p2p/<peer id>` at its end, if it has a
-/// bootnode's shape and names no other peer.
-fn bootnode_address(
-	addr: &Multiaddr,
-	peer_id: &PeerId,
-	allow_private_ip: bool,
-) -> Option<Multiaddr> {
-	let mut addr = addr.clone();
-	match addr.iter().last() {
-		Some(Protocol::P2p(named)) if PeerId::from_multihash(named).ok() != Some(*peer_id) => {
-			return None
-		},
-		Some(Protocol::P2p(_)) => {},
-		_ => addr.push(Protocol::P2p((*peer_id).into())),
+/// `addr` of `peer_id` with `/p2p/<peer id>` at its end, if it names no other peer and
+/// [`para_peers::is_usable`] accepts it.
+fn node_address(addr: &Multiaddr, peer_id: &PeerId, allow_private_ip: bool) -> Option<Multiaddr> {
+	if !para_peers::is_usable(addr, peer_id, allow_private_ip) {
+		return None;
 	}
-	let (named, addr) = para_peers::known_bootnode(&addr, allow_private_ip)?;
-	(named == *peer_id).then_some(addr)
+	let mut addr = addr.clone();
+	if !matches!(addr.iter().last(), Some(Protocol::P2p(_))) {
+		addr.push(Protocol::P2p((*peer_id).into()));
+	}
+	Some(addr)
 }
 
 /// The record a discovery round's `answers` make: the DHT most answering nodes name, and up to
-/// [`MAX_BOOTNODES`] addresses of those nodes, one per node before any node gets a second. Of DHTs
+/// [`MAX_BOOTNODES`] of those nodes with up to [`MAX_ADDRESSES_PER_PEER`] addresses each. Of DHTs
 /// named equally often, `previous`'s is kept, or else the lowest. `None` without a usable answer.
 pub(crate) fn record_from(
 	answers: &[ParanodeAnswer],
@@ -112,13 +105,13 @@ pub(crate) fn record_from(
 	let mut by_dht = BTreeMap::<([u8; 32], ForkId), Vec<(PeerId, Vec<Multiaddr>)>>::new();
 	for answer in answers {
 		let Some(dht) = dht_of(answer) else {
-			log::debug!(target: LOG_TARGET, "Skipping node {}: unusable genesis hash or fork id", answer.peer_id);
+			tracing::debug!(target: LOG_TARGET, peer_id = %answer.peer_id, "Skipping a node: unusable genesis hash or fork id.");
 			continue;
 		};
 		let addresses = answer
 			.addresses
 			.iter()
-			.filter_map(|addr| bootnode_address(addr, &answer.peer_id, allow_private_ip))
+			.filter_map(|addr| node_address(addr, &answer.peer_id, allow_private_ip))
 			.collect::<Vec<_>>();
 		if addresses.is_empty() {
 			continue;
@@ -145,27 +138,14 @@ pub(crate) fn record_from(
 		.or_else(|| tied.min())?
 		.clone();
 	if by_dht.len() > 1 {
-		log::debug!(
-			target: LOG_TARGET,
-			"Nodes disagree on the para's DHT; following the one {most} of them name",
-		);
+		tracing::debug!(target: LOG_TARGET, most, "Nodes disagree on the para's DHT; following the one most of them name.");
 	}
 	let mut nodes = by_dht.remove(&chosen)?;
-	nodes.sort_by_key(|(peer_id, _)| peer_id.to_bytes());
-
-	let mut addresses = Vec::new();
-	let deepest = nodes.iter().map(|(_, addresses)| addresses.len()).max().unwrap_or_default();
-	'fill: for depth in 0..deepest {
-		for (_, node_addresses) in &nodes {
-			if addresses.len() >= MAX_BOOTNODES {
-				break 'fill;
-			}
-			if let Some(addr) = node_addresses.get(depth) {
-				addresses.push(addr.clone());
-			}
-		}
+	nodes.truncate(MAX_BOOTNODES);
+	for (_, addresses) in &mut nodes {
+		addresses.truncate(MAX_ADDRESSES_PER_PEER);
 	}
-	Some(BootnodeRecord { genesis: chosen.0, fork_id: chosen.1, addresses })
+	Some(BootnodeRecord { genesis: chosen.0, fork_id: chosen.1, nodes })
 }
 
 /// What [`records`] waits on between rounds.
@@ -204,7 +184,7 @@ fn records(rounds: Rounds) -> impl Stream<Item = Option<BootnodeRecord>> + Unpin
 				}
 			}
 			rounds.first = false;
-			let para_id = rounds.discovery.para_id();
+			let para_id = u32::from(rounds.discovery.para_id());
 			let round = rounds.discovery.round(ROUND_TIMEOUT, rounds.local_para_peer).fuse();
 			let answers = futures::select! {
 				answers = Box::pin(round) => answers,
@@ -216,35 +196,26 @@ fn records(rounds: Rounds) -> impl Stream<Item = Option<BootnodeRecord>> + Unpin
 			let answers = match answers {
 				Ok(answers) => answers,
 				Err(error) => {
-					log::warn!(target: LOG_TARGET, "Discovery round of {para_id:?} failed: {error}");
+					tracing::warn!(target: LOG_TARGET, para_id, %error, "A discovery round failed.");
 					continue;
 				},
 			};
 			let Some(record) =
 				record_from(&answers, rounds.previous.as_ref(), rounds.allow_private_ip)
 			else {
-				log::debug!(target: LOG_TARGET, "No usable node of {para_id:?} on the relay chain DHT yet");
+				tracing::debug!(target: LOG_TARGET, para_id, "No usable node of the para on the relay chain DHT yet.");
 				continue;
 			};
 			let chosen = Some((record.genesis, record.fork_id.clone()));
 			let dissenting = answers.iter().filter(|answer| dht_of(answer) != chosen).count();
 			if dissenting > 0 {
-				log::debug!(
-					target: LOG_TARGET,
-					"{dissenting} of {} nodes of {para_id:?} name another DHT or none; left them out",
-					answers.len(),
-				);
+				tracing::debug!(target: LOG_TARGET, para_id, dissenting, answers = answers.len(), "Left out the nodes that name another DHT or none.");
 			}
 			// The same record again only once every peer is gone, e.g. removed after failures.
 			if rounds.previous.as_ref() == Some(&record) && !rounds.peers.peers().is_empty() {
 				continue;
 			}
-			log::info!(
-				target: LOG_TARGET,
-				"Found {} nodes of {para_id:?} on the relay chain DHT; its record has {} addresses",
-				answers.len(),
-				record.addresses.len(),
-			);
+			tracing::info!(target: LOG_TARGET, para_id, answers = answers.len(), nodes = record.nodes.len(), "Found nodes of the para on the relay chain DHT.");
 			rounds.previous = Some(record.clone());
 			return Some((Some(record), rounds));
 		}
@@ -265,11 +236,11 @@ pub(crate) struct RelayPeers {
 	own: ParaId,
 	relay_chain_interface: Arc<dyn RelayChainInterface>,
 	relay_chain_network: Arc<dyn NetworkService>,
+	relay_chain_genesis: RelayHash,
 	relay_chain_fork_id: Option<String>,
 	parachain_network: Arc<dyn NetworkService>,
 	kademlia: ClientKademlia,
 	allow_private_ip: bool,
-	queries: Arc<Semaphore>,
 	spawner: SpawnTaskHandle,
 	followed: Arc<parking_lot::Mutex<BTreeMap<ParaId, Followed>>>,
 }
@@ -279,6 +250,7 @@ pub(crate) struct RelayPeersParams {
 	pub own: ParaId,
 	pub relay_chain_interface: Arc<dyn RelayChainInterface>,
 	pub relay_chain_network: Arc<dyn NetworkService>,
+	pub relay_chain_genesis: RelayHash,
 	pub relay_chain_fork_id: Option<String>,
 	pub parachain_network: Arc<dyn NetworkService>,
 	pub kademlia: ClientKademlia,
@@ -292,11 +264,11 @@ impl RelayPeers {
 			own: params.own,
 			relay_chain_interface: params.relay_chain_interface,
 			relay_chain_network: params.relay_chain_network,
+			relay_chain_genesis: params.relay_chain_genesis,
 			relay_chain_fork_id: params.relay_chain_fork_id,
 			parachain_network: params.parachain_network,
 			kademlia: params.kademlia,
 			allow_private_ip: params.allow_private_ip,
-			queries: para_peers::discovery_queries(),
 			spawner: params.spawner,
 			followed: Default::default(),
 		}
@@ -320,7 +292,7 @@ impl RelayPeers {
 		let mut followed = self.followed.lock();
 		for (para, entry) in followed.iter_mut() {
 			if !wanted.contains(para) && entry.stop.take().is_some() {
-				log::info!(target: LOG_TARGET, "No longer following {para:?}");
+				tracing::info!(target: LOG_TARGET, para_id = u32::from(*para), "No longer following the para.");
 			}
 		}
 		for para in wanted {
@@ -334,7 +306,7 @@ impl RelayPeers {
 			}
 			let (stop, stopped) = oneshot::channel();
 			entry.stop = Some(stop);
-			log::info!(target: LOG_TARGET, "Following {para:?} on the relay chain DHT");
+			tracing::info!(target: LOG_TARGET, para_id = u32::from(para), "Following the para on the relay chain DHT.");
 			self.spawner.spawn(
 				"spec-msg-relay-peers",
 				Some("spec-msg"),
@@ -344,95 +316,31 @@ impl RelayPeers {
 	}
 
 	async fn run(self, para: ParaId, peers: Peers, stop: oneshot::Receiver<()>) {
-		let mut stop = stop.fuse();
-		let new = || {
-			SourceDiscovery::new(
-				para,
-				self.relay_chain_interface.clone(),
-				self.relay_chain_network.clone(),
-				self.relay_chain_fork_id.clone(),
-			)
-		};
-		let Some(discovery) = retrying(para, new, RETRY_INTERVAL, &mut stop).await else {
-			return;
-		};
+		let discovery = SourceDiscovery::new(
+			para,
+			self.relay_chain_interface.clone(),
+			self.relay_chain_network.clone(),
+			self.relay_chain_genesis,
+			self.relay_chain_fork_id.as_deref(),
+		);
 		let records = records(Rounds {
 			discovery,
 			peers: peers.clone(),
 			local_para_peer: self.parachain_network.local_peer_id(),
 			allow_private_ip: self.allow_private_ip,
 			previous: None,
-			stop,
+			stop: stop.fuse(),
 			first: true,
 			stopped: false,
 		});
-		para_peers::discover(
-			peers,
-			None,
-			records,
-			self.kademlia.clone(),
-			self.parachain_network.clone(),
-			self.queries.clone(),
-		)
-		.await;
-	}
-}
-
-/// What `make` gives, made again every `interval` while it fails, or `None` once `stop` fires or
-/// is dropped.
-async fn retrying<T, E: std::fmt::Display, F: Future<Output = Result<T, E>>>(
-	para: ParaId,
-	mut make: impl FnMut() -> F,
-	interval: Duration,
-	stop: &mut futures::future::Fuse<oneshot::Receiver<()>>,
-) -> Option<T> {
-	loop {
-		futures::select! {
-			made = Box::pin(make().fuse()) => match made {
-				Ok(made) => return Some(made),
-				Err(error) => log::warn!(target: LOG_TARGET, "Unable to discover {para:?}, trying again in {interval:?}: {error}"),
-			},
-			_ = &mut *stop => return None,
-		}
-		futures::select! {
-			_ = futures_timer::Delay::new(interval).fuse() => {},
-			_ = &mut *stop => return None,
-		}
+		para_peers::discover(peers, records, self.kademlia.clone(), self.parachain_network.clone())
+			.await;
 	}
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
-
-	#[tokio::test]
-	async fn discovery_is_made_again_until_it_works_or_is_stopped() {
-		let (_keep, stopped) = oneshot::channel::<()>();
-		let mut stop = stopped.fuse();
-		let mut attempts = 0;
-		let make = || {
-			attempts += 1;
-			futures::future::ready(if attempts < 3 { Err("not yet") } else { Ok(attempts) })
-		};
-		let interval = Duration::from_millis(1);
-		assert_eq!(retrying(ParaId::from(1), make, interval, &mut stop).await, Some(3));
-
-		let (stopper, stopped) = oneshot::channel::<()>();
-		let mut stop = stopped.fuse();
-		let failing = || futures::future::ready(Err::<(), _>("never"));
-		let retry = retrying(ParaId::from(1), failing, Duration::from_secs(3600), &mut stop);
-		drop(stopper);
-		let stopped = tokio::time::timeout(Duration::from_secs(5), retry).await;
-		assert_eq!(stopped, Ok(None), "a stop ends the wait for the next attempt");
-
-		// Also while an attempt is pending.
-		let (stopper, stopped) = oneshot::channel::<()>();
-		let mut stop = stopped.fuse();
-		let pending = || futures::future::pending::<Result<(), &str>>();
-		let retry = retrying(ParaId::from(1), pending, interval, &mut stop);
-		drop(stopper);
-		assert_eq!(tokio::time::timeout(Duration::from_secs(5), retry).await, Ok(None));
-	}
 
 	fn answer(
 		peer_id: PeerId,
@@ -459,13 +367,7 @@ mod tests {
 	}
 
 	fn peers_of(record: &BootnodeRecord) -> Vec<PeerId> {
-		let mut peers = record
-			.addresses
-			.iter()
-			.filter_map(PeerId::try_from_multiaddr)
-			.collect::<Vec<_>>();
-		peers.dedup();
-		peers
+		record.nodes.iter().map(|(peer_id, _)| *peer_id).collect()
 	}
 
 	#[test]
@@ -528,10 +430,10 @@ mod tests {
 		)];
 		let record = record_from(&answers, None, false).unwrap();
 		let expected = format!("/ip4/8.8.8.8/tcp/1/p2p/{node}").parse::<Multiaddr>().unwrap();
-		assert_eq!(record.addresses, vec![expected]);
+		assert_eq!(record.nodes, vec![(node, vec![expected])]);
 
 		let with_private = record_from(&answers, None, true).unwrap();
-		assert_eq!(with_private.addresses.len(), 2);
+		assert_eq!(with_private.nodes[0].1.len(), 2);
 	}
 
 	#[test]
@@ -546,25 +448,17 @@ mod tests {
 	}
 
 	#[test]
-	fn every_node_gets_one_address_before_any_gets_a_second() {
-		let nodes = (0..5).map(|_| ed25519_peer()).collect::<Vec<_>>();
-		let answers = nodes
-			.iter()
-			.map(|node| {
-				answer(
-					*node,
-					&["/ip4/8.8.8.8/tcp/1", "/ip4/8.8.8.8/tcp/2", "/ip4/8.8.8.8/tcp/3"],
-					1,
-					None,
-				)
-			})
+	fn the_nodes_and_each_ones_addresses_are_capped_apart() {
+		let addresses = (1..=MAX_ADDRESSES_PER_PEER + 2)
+			.map(|port| format!("/ip4/8.8.8.8/tcp/{port}"))
 			.collect::<Vec<_>>();
+		let addresses = addresses.iter().map(String::as_str).collect::<Vec<_>>();
+		let nodes = (0..MAX_BOOTNODES + 2).map(|_| ed25519_peer()).collect::<Vec<_>>();
+		let answers =
+			nodes.iter().map(|node| answer(*node, &addresses, 1, None)).collect::<Vec<_>>();
 		let record = record_from(&answers, None, false).unwrap();
-		assert_eq!(record.addresses.len(), MAX_BOOTNODES);
-		let mut peers = peers_of(&record);
-		peers.sort();
-		peers.dedup();
-		assert_eq!(peers.len(), nodes.len());
+		assert_eq!(peers_of(&record), nodes[..MAX_BOOTNODES].to_vec());
+		assert!(record.nodes.iter().all(|(_, addrs)| addrs.len() == MAX_ADDRESSES_PER_PEER));
 	}
 
 	#[test]
@@ -580,10 +474,9 @@ mod tests {
 		assert_eq!(record.genesis, [2; 32], "a counts once");
 		let record = record_from(&answers[..3], None, false).unwrap();
 		assert_eq!(record.genesis, [1; 32], "the tie keeps the lowest");
-		let listed = record.addresses.clone();
 		let expected = ["/ip4/6.6.6.6/tcp/1", "/ip4/8.8.8.8/tcp/1"]
 			.map(|addr| format!("{addr}/p2p/{a}").parse::<Multiaddr>().unwrap());
-		assert_eq!(listed, expected.to_vec());
+		assert_eq!(record.nodes, vec![(a, expected.to_vec())]);
 	}
 
 	#[test]

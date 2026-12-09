@@ -601,8 +601,8 @@ impl Transport for Reporting {
 }
 
 #[test]
-fn each_peer_tried_is_reported_and_a_refusal_only_once_another_peer_served() {
-	use crate::Outcome::{Bad, Failed, Refused, Served};
+fn each_peer_tried_is_reported_and_a_refusal_as_such_only_once_another_peer_served() {
+	use crate::Outcome::{Bad, Declined, Failed, Refused, Served};
 	let mut archive = TestArchive::open(Arc::new(MemoryStore::default()));
 	let mut model = Model::default();
 	let a = channel(2000);
@@ -628,13 +628,20 @@ fn each_peer_tried_is_reported_and_a_refusal_only_once_another_peer_served() {
 		]
 	);
 
-	// A root nobody holds: every peer that answers refuses, and only the failure is reported.
+	// A root nobody holds: every peer that answers refuses, and is reported as declining.
 	transport.reports.lock().clear();
 	let mut elsewhere = TestArchive::open(Arc::new(MemoryStore::default()));
 	let other_root = import(&mut elsewhere, &mut Model::default(), 1, vec![(a, payloads(9, 1))]);
 	let unknown = messages(a, 0, other_root, u32::MAX);
 	assert!(run_fetch_with(&transport, &unknown, None).is_err());
-	assert_eq!(*transport.reports.lock(), vec![(source, transport.unreachable, Failed)]);
+	assert_eq!(
+		*transport.reports.lock(),
+		vec![
+			(source, transport.unreachable, Failed),
+			(source, liar_id, Declined),
+			(source, honest_id, Declined)
+		]
+	);
 
 	// A peer that refuses a request another peer then serves is reported.
 	let refuser = (PeerId::random(), TestPeer { archive: Arc::new(elsewhere), tamper: false });

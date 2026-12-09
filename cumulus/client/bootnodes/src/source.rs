@@ -32,13 +32,12 @@ use crate::{
 	schema::Response,
 };
 use codec::{CompactRef, Decode, Encode};
-use cumulus_primitives_core::{relay_chain::BlockId, ParaId};
-use cumulus_relay_chain_interface::{RelayChainError, RelayChainInterface, RelayChainResult};
+use cumulus_primitives_core::{relay_chain::Hash as RelayHash, ParaId};
+use cumulus_relay_chain_interface::{RelayChainInterface, RelayChainResult};
 use futures::{
 	channel::oneshot, future::BoxFuture, pin_mut, stream::FuturesUnordered, FutureExt, StreamExt,
 };
 use log::{debug, trace};
-use num_traits::Zero;
 use prost::Message;
 use sc_network::{
 	event::{DhtEvent, Event},
@@ -147,28 +146,24 @@ pub struct SourceDiscovery {
 
 impl SourceDiscovery {
 	/// Discovery of `para_id`'s nodes over `relay_chain_network`, whose chain has
-	/// `relay_chain_fork_id`.
-	pub async fn new(
+	/// `relay_chain_genesis` and `relay_chain_fork_id`.
+	pub fn new(
 		para_id: ParaId,
 		relay_chain_interface: Arc<dyn RelayChainInterface>,
 		relay_chain_network: Arc<dyn NetworkService>,
-		relay_chain_fork_id: Option<String>,
-	) -> RelayChainResult<Self> {
-		let genesis = relay_chain_interface
-			.header(BlockId::Number(Zero::zero()))
-			.await?
-			.ok_or_else(|| RelayChainError::GenericError("no relay chain genesis".into()))?
-			.hash();
-		Ok(Self {
+		relay_chain_genesis: RelayHash,
+		relay_chain_fork_id: Option<&str>,
+	) -> Self {
+		Self {
 			para_id,
 			para_id_scale_compact: CompactRef(&para_id).encode(),
 			relay_chain_interface,
 			relay_chain_network,
 			paranode_protocol_name: paranode_protocol_name(
-				genesis.as_bytes(),
-				relay_chain_fork_id.as_deref(),
+				relay_chain_genesis.as_bytes(),
+				relay_chain_fork_id,
 			),
-		})
+		}
 	}
 
 	/// The para this discovers.

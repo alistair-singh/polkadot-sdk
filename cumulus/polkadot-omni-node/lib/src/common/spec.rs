@@ -444,10 +444,22 @@ pub(crate) trait NodeSpec: BaseNodeSpec {
 					(proto, config)
 				});
 
-			let spec_msg_requests = node_extra_args.spec_msg.as_ref().map(|_| {
-				let requests = spec_msg::register_protocol::<_, Net>(&mut net_config);
-				(requests, net_config.client_kademlia())
-			});
+			let spec_msg_requests = match &node_extra_args.spec_msg {
+				Some(_) => {
+					// Names the relay chain's `/paranode` protocol, which finds other paras' nodes.
+					let relay_chain_genesis = relay_chain_interface
+						.header(cumulus_primitives_core::relay_chain::BlockId::Number(0))
+						.await
+						.map_err(|e| sc_service::Error::Application(e.into()))?
+						.ok_or_else(|| {
+							sc_service::Error::Application("no relay chain genesis".into())
+						})?
+						.hash();
+					let requests = spec_msg::register_protocol::<_, Net>(&mut net_config);
+					Some((requests, net_config.client_kademlia(), relay_chain_genesis))
+				},
+				None => None,
+			};
 			let allow_private_ip = matches!(
 				parachain_config.network.transport,
 				sc_network::config::TransportConfig::Normal { allow_private_ip: true, .. },
@@ -502,7 +514,7 @@ pub(crate) trait NodeSpec: BaseNodeSpec {
 
 			let spec_msg_receiver =
 				node_extra_args.spec_msg.as_ref().zip(spec_msg_requests).and_then(
-					|(config, (requests, kademlia))| {
+					|(config, (requests, kademlia, relay_chain_genesis))| {
 						spec_msg::start(
 							config,
 							client.clone(),
@@ -511,6 +523,7 @@ pub(crate) trait NodeSpec: BaseNodeSpec {
 								network: network.clone(),
 								sync_service: sync_service.clone(),
 								relay_chain_network: relay_chain_network.clone(),
+								relay_chain_genesis,
 								relay_chain_fork_id: relay_chain_fork_id.clone(),
 								kademlia,
 								allow_private_ip,

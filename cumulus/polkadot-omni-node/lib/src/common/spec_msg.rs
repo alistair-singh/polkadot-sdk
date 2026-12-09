@@ -26,7 +26,6 @@
 //! The own chain's peers, which the archive backfills from, are the ones sync is connected to.
 
 use crate::common::{
-	para_peers,
 	relay_peers::{RelayPeers, RelayPeersParams},
 	types::{ParachainBackend, ParachainClient},
 	ConstructNodeRuntimeApi, NodeBlock,
@@ -75,6 +74,7 @@ pub(crate) struct SpecMsgNetwork<Block: NodeBlock> {
 	pub sync_service: Arc<SyncingService<Block>>,
 	/// The relay chain network, whose DHT names the other paras' nodes.
 	pub relay_chain_network: Arc<dyn NetworkService>,
+	pub relay_chain_genesis: cumulus_primitives_core::relay_chain::Hash,
 	pub relay_chain_fork_id: Option<String>,
 	/// Opens instances on the other paras' DHTs.
 	pub kademlia: ClientKademlia,
@@ -118,6 +118,7 @@ where
 		own: para_id,
 		relay_chain_interface: relay_chain_interface.clone(),
 		relay_chain_network: net.relay_chain_network,
+		relay_chain_genesis: net.relay_chain_genesis,
 		relay_chain_fork_id: net.relay_chain_fork_id,
 		parachain_network: net.network.clone(),
 		kademlia: net.kademlia,
@@ -220,15 +221,7 @@ impl Transport for DiscoveredTransport {
 			return;
 		}
 		if let Some(peers) = self.relay_peers.peers(source) {
-			peers.report(
-				peer,
-				match outcome {
-					Outcome::Served => para_peers::Outcome::Success,
-					// A refusal of a request another peer served counts as a failure.
-					Outcome::Failed | Outcome::Refused => para_peers::Outcome::RequestFailed,
-					Outcome::Bad => para_peers::Outcome::Garbage,
-				},
-			);
+			peers.report(peer, outcome);
 		}
 	}
 }
@@ -314,7 +307,7 @@ async fn follow_channel_paras<Block, RuntimeApi>(
 		}
 		let Some(paras) = channel_paras(&client, import.hash, collator) else { continue };
 		if current.as_ref() != Some(&paras) {
-			log::debug!(target: LOG_TARGET, "Channels name the paras {paras:?}");
+			tracing::debug!(target: LOG_TARGET, ?paras, "Channels name these paras.");
 			relay_peers.follow(&paras);
 			current = Some(paras);
 		}
