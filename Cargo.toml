@@ -1597,5 +1597,5 @@ x25519-dalek = { opt-level = 3 }
 zeroize = { opt-level = 3 }
 
 [patch.crates-io]
-# Runtime Kademlia registration and the open Kademlia fixes, until they are released.
-litep2p = { git = "https://github.com/alistair-singh/litep2p", rev = "d2b7840435c5b6f2be1d8418b934661b90286fe7" }
+# Runtime Kademlia registration (paritytech/litep2p#697), until it is released.
+litep2p = { git = "https://github.com/paritytech/litep2p", rev = "82957e3bb5808d3b05f66e3d34eb0bf4ebaf6431" }
