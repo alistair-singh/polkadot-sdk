@@ -211,11 +211,9 @@ where
 			wants.registers.keys().all(|id| {
 				let stream = id.peer_ack_stream(self.us).1;
 				pool.heads.get(&stream).is_some_and(|head| head.under == *root)
-			}) &&
-			wants.channels.iter().all(|(id, stored)| {
-				covers(pool, &id.sender_data_stream(self.us).1, stored.leaf_count())
-			}) &&
-			state.unbound_endpoints(*source, *root).next().is_none()
+			}) && wants.channels.iter().all(|(id, stored)| {
+			covers(pool, &id.sender_data_stream(self.us).1, stored.leaf_count())
+		}) && state.unbound_endpoints(*source, *root).next().is_none()
 	}
 
 	/// `root` is `source`'s newest included root: fetch under it what `wants` names and bind the
