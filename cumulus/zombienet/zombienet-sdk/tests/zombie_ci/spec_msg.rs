@@ -1011,6 +1011,7 @@ async fn late_node_steps(
 	let receiver: OnlineClient<PolkadotConfig> =
 		network.get_node(RECEIVER_COLLATOR)?.wait_client().await?;
 	open_spec_msg_channel(&sender, &receiver, SENDER, RECEIVER, 0).await?;
+	wait_open_finalized(&sender).await?;
 	// Discovery finds the sender collator, so the receiver would consume the XCM before the late
 	// node exists, leaving it nothing to serve. Hold the receiver until the late node is up.
 	let receiver_collator = network.get_node(RECEIVER_COLLATOR)?.clone();
@@ -2672,6 +2673,19 @@ fn report(path: &str, samples: &[Sample]) {
 		"{path}: {}",
 		stats("pickup", of(|s| s.processed_relay as i64 - s.included_relay as i64))
 	);
+}
+
+/// Wait until the sender's finalized chain has lane 0 to `RECEIVER` open. The open is seen first
+/// on a best block, which a reorg can drop: a send that must land after it waits for this.
+async fn wait_open_finalized(sender: &OnlineClient<PolkadotConfig>) -> Result<(), anyhow::Error> {
+	wait_for("the sender to finalize the open channel", || async {
+		let finalized = sender.blocks().at_latest().await?.hash();
+		let states =
+			channel_map_at::<OutChannelId, OutChannelState>(sender, "OutChannels", finalized)
+				.await?;
+		Ok(states.get(&out_channel()).is_some_and(is_open))
+	})
+	.await
 }
 
 fn is_open(state: &OutChannelState) -> bool {
