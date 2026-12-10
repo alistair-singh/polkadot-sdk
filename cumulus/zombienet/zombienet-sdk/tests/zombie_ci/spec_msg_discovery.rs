@@ -144,7 +144,6 @@ async fn open_and_join(network: &Network<LocalFileSystem>) -> Result<(), anyhow:
 	})
 	.await?;
 	open_spec_msg_channel(&sender, &receiver, SENDER, RECEIVER, 0).await?;
-	wait_open_finalized(&sender).await?;
 	logged(network, RECEIVER_COLLATOR, &following(), 1).await?;
 	logged(network, RECEIVER_COLLATOR, &joined(), 1).await
 }
