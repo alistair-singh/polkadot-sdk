@@ -47,6 +47,9 @@ for path in "${tests[@]}"; do
 	# Cargo exits 0 when nothing ran: count a test as passed only if one did.
 	if [ $status = 0 ] && grep -qE "^test result: ok\. [1-9][0-9]* passed" "$LOGS/$name.log"; then
 		echo "ok   $name $((SECONDS - start))s"
+		# Each network keeps every node's database: drop a passing test's, or they fill the disk.
+		dir=$(grep -oEm1 '/[^ ]*/zombie-[0-9a-f-]{36}' "$LOGS/$name.log" | head -1)
+		[ -n "$dir" ] && rm -rf "$dir"
 	else
 		echo "FAIL $name $((SECONDS - start))s, see $LOGS/$name.log"
 		failed+=("$name")
