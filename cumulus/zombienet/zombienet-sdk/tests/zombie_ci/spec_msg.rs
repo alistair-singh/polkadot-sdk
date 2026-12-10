@@ -4,9 +4,10 @@
 //! Speculative messaging end to end: two penpal chains open a channel and deliver an XCM with no
 //! HRMP channel between them.
 //!
-//! Each chain both sends and receives: the sender reads the receiver's `Ack` register, so each
-//! collator names the other as its static `--spec-msg-peer`. Zombienet derives a node's key from
-//! its name, so both peer ids are known before spawn.
+//! Each chain both sends and receives: the sender reads the receiver's `Ack` register. No node is
+//! told any peer: each collator follows the paras its receiver fetches from, finds their nodes on
+//! the relay chain DHT (RFC-0008) and joins each para's own DHT as a client. Discovery itself is
+//! tested in [`discovery`].
 //!
 //! The delivery test logs one checkpoint per protocol step, each read from chain state: the
 //! sender's committed root, the relay's provides window, the receiver's consumption record, and
@@ -37,6 +38,7 @@ use std::{
 	time::Duration,
 };
 use zombienet_configuration::shared::node::{Buildable, NodeConfigBuilder};
+use zombienet_orchestrator::network::node::LogLineCountOptions;
 use zombienet_sdk::{
 	subxt::{
 		self,
@@ -121,8 +123,7 @@ async fn run_delivery_steps(steps: &str) -> Result<(), anyhow::Error> {
 			connect(RECEIVER_RPC_PORT).await?,
 		)
 	} else {
-		let network =
-			spawn_network((SENDER_COLLATOR, SENDER_P2P_PORT), NetworkMode::Ordinary).await?;
+		let network = spawn_network(NetworkMode::Ordinary).await?;
 		let relay: OnlineClient<PolkadotConfig> = network.get_node("alice")?.wait_client().await?;
 		let sender: OnlineClient<PolkadotConfig> =
 			network.get_node(SENDER_COLLATOR)?.wait_client().await?;
@@ -504,8 +505,7 @@ async fn spec_msg_delivers_across_collator_restarts() -> Result<(), anyhow::Erro
 		env_logger::Env::default().filter_or(env_logger::DEFAULT_FILTER_ENV, "info"),
 	);
 	let test = async {
-		let network =
-			spawn_network((SENDER_COLLATOR, SENDER_P2P_PORT), NetworkMode::Restarts).await?;
+		let network = spawn_network(NetworkMode::Restarts).await?;
 		let source = network.get_node(SENDER_COLLATOR)?;
 		let destination = network.get_node(RECEIVER_COLLATOR)?;
 		let sender: OnlineClient<PolkadotConfig> = source.wait_client().await?;
@@ -970,9 +970,14 @@ enum Join {
 	Warp,
 }
 
-/// A late sender-chain node that prunes state, and alone serves the receiver, opens the channel:
-/// the receiver executes an XCM sent before the node joined, then a fresh XCM. The node
-/// major-syncs and archives each block's sends while its import notification pins the state.
+/// A late sender-chain node that prunes state joins after an XCM was sent: the receiver executes
+/// that XCM, then a fresh one. The node major-syncs and archives each block's sends while its
+/// import notification pins the state.
+///
+/// The receiver's collator is paused from before the send until the late node holds the XCM, so
+/// it is still unconsumed when the node is up. With discovery the receiver also finds the sender
+/// collator, so this shows the late node archives (or seeds and backfills) the history, not that
+/// the receiver fetched only from it.
 #[tokio::test(flavor = "multi_thread")]
 async fn spec_msg_late_full_sync_node_serves_history() -> Result<(), anyhow::Error> {
 	late_node_serves_history(Join::Full).await
@@ -989,7 +994,7 @@ async fn late_node_serves_history(join: Join) -> Result<(), anyhow::Error> {
 	let _ = env_logger::try_init_from_env(
 		env_logger::Env::default().filter_or(env_logger::DEFAULT_FILTER_ENV, "info"),
 	);
-	let mut network = spawn_network((LATE_NODE, LATE_P2P_PORT), NetworkMode::Ordinary).await?;
+	let mut network = spawn_network(NetworkMode::Ordinary).await?;
 	// Both late-node tests bind the same ports: free them before the next one starts.
 	let result = late_node_steps(&mut network, join).await;
 	network.destroy().await?;
@@ -1006,7 +1011,10 @@ async fn late_node_steps(
 	let receiver: OnlineClient<PolkadotConfig> =
 		network.get_node(RECEIVER_COLLATOR)?.wait_client().await?;
 	open_spec_msg_channel(&sender, &receiver, SENDER, RECEIVER, 0).await?;
-	let blocks = receiver.blocks().subscribe_finalized().await?;
+	// Discovery finds the sender collator, so the receiver would consume the XCM before the late
+	// node exists, leaving it nothing to serve. Hold the receiver until the late node is up.
+	let receiver_collator = network.get_node(RECEIVER_COLLATOR)?.clone();
+	receiver_collator.pause().await?;
 	let (hash, ids) = submit_sudo(&sender, send_xcm_to(RECEIVER), true).await?;
 	let [id] = ids.as_slice() else { return Err(anyhow!("expected one historical XCM")) };
 	let sent = sender.blocks().at(hash).await?.number();
@@ -1020,9 +1028,6 @@ async fn late_node_steps(
 		("-lsync=info,spec-msg=debug").into(),
 		("--enable-spec-msg").into(),
 		("--state-pruning", LATE_PRUNING.to_string().as_str()).into(),
-		("--spec-msg-peer", peer_arg(SENDER, SENDER_COLLATOR, SENDER_P2P_PORT)?.as_str()).into(),
-		("--spec-msg-peer", peer_arg(RECEIVER, RECEIVER_COLLATOR, RECEIVER_P2P_PORT)?.as_str())
-			.into(),
 		("--relay-chain-rpc-urls", "{{ZOMBIE:alice:ws_uri}}").into(),
 	];
 	if join == Join::Warp {
@@ -1036,9 +1041,25 @@ async fn late_node_steps(
 	};
 	network.add_collator(LATE_NODE, options, SENDER).await?;
 
+	// Up means the XCM's block archived after a full sync, or backfilled after a warp sync.
+	let up = match join {
+		Join::Full => format!("Archived block #{sent} "),
+		Join::Warp => "Backfilled ".to_string(),
+	};
+	let options = LogLineCountOptions::new(|n| n >= 1, Duration::from_secs(300), false);
+	let late = network.get_node(LATE_NODE)?;
+	if !late.wait_log_line_count_with_timeout(&up, false, options).await?.success() {
+		receiver_collator.resume().await?;
+		return Err(anyhow!("{LATE_NODE} never logged \"{up}\""));
+	}
+	receiver_collator.resume().await?;
+	// The pause dropped the RPC connection to the receiver collator.
+	let receiver: OnlineClient<PolkadotConfig> = receiver_collator.wait_client().await?;
+	let blocks = receiver.blocks().subscribe_finalized().await?;
+
 	check_destination(blocks, RECEIVER, &BTreeMap::from([(id.clone(), (SENDER, RECEIVER))]))
 		.await?;
-	log::info!("{LATE_NODE} served the historical XCM from block #{sent}");
+	log::info!("The historical XCM from block #{sent} was executed with {LATE_NODE} up");
 	send_and_follow(&relay, &sender, &receiver).await?;
 
 	Ok(())
@@ -1093,8 +1114,7 @@ async fn spec_msg_routes_across_three_parachains() -> Result<(), anyhow::Error> 
 		env_logger::Env::default().filter_or(env_logger::DEFAULT_FILTER_ENV, "info"),
 	);
 	let test = async {
-		let network =
-			spawn_network((SENDER_COLLATOR, SENDER_P2P_PORT), NetworkMode::ThreeParachains).await?;
+		let network = spawn_network(NetworkMode::ThreeParachains).await?;
 		let a: OnlineClient<PolkadotConfig> =
 			network.get_node(SENDER_COLLATOR)?.wait_client().await?;
 		let b: OnlineClient<PolkadotConfig> =
@@ -1180,8 +1200,7 @@ async fn spec_msg_drains_channels_closed_by_either_peer() -> Result<(), anyhow::
 		env_logger::Env::default().filter_or(env_logger::DEFAULT_FILTER_ENV, "info"),
 	);
 	let test = async {
-		let network =
-			spawn_network((SENDER_COLLATOR, SENDER_P2P_PORT), NetworkMode::Ordinary).await?;
+		let network = spawn_network(NetworkMode::Ordinary).await?;
 		let a: OnlineClient<PolkadotConfig> =
 			network.get_node(SENDER_COLLATOR)?.wait_client().await?;
 		let b: OnlineClient<PolkadotConfig> =
@@ -1281,8 +1300,7 @@ async fn spec_msg_hrmp_cutover_and_rollback() -> Result<(), anyhow::Error> {
 		env_logger::Env::default().filter_or(env_logger::DEFAULT_FILTER_ENV, "info"),
 	);
 	let test = async {
-		let network =
-			spawn_network((SENDER_COLLATOR, SENDER_P2P_PORT), NetworkMode::Ordinary).await?;
+		let network = spawn_network(NetworkMode::Ordinary).await?;
 		let relay: OnlineClient<PolkadotConfig> = network.get_node("alice")?.wait_client().await?;
 		let sender: OnlineClient<PolkadotConfig> =
 			network.get_node(SENDER_COLLATOR)?.wait_client().await?;
@@ -1350,7 +1368,7 @@ async fn cutover_network(
 	let _ = env_logger::try_init_from_env(
 		env_logger::Env::default().filter_or(env_logger::DEFAULT_FILTER_ENV, "info"),
 	);
-	let network = spawn_network((SENDER_COLLATOR, SENDER_P2P_PORT), NetworkMode::Restarts).await?;
+	let network = spawn_network(NetworkMode::Restarts).await?;
 	let relay: OnlineClient<PolkadotConfig> = network.get_node("alice")?.wait_client().await?;
 	let sender: OnlineClient<PolkadotConfig> =
 		network.get_node(SENDER_COLLATOR)?.wait_client().await?;
@@ -1469,9 +1487,7 @@ async fn spec_msg_waits_for_a_withheld_sender_candidate() -> Result<(), anyhow::
 	);
 	let control = tempfile::tempdir()?;
 	let gate = control.path().join("withhold");
-	let network =
-		spawn_network((SENDER_COLLATOR, SENDER_P2P_PORT), NetworkMode::Withhold(gate.clone()))
-			.await?;
+	let network = spawn_network(NetworkMode::Withhold(gate.clone())).await?;
 	let relay: OnlineClient<PolkadotConfig> = network.get_node("alice")?.wait_client().await?;
 	let sender: OnlineClient<PolkadotConfig> =
 		network.get_node(SENDER_COLLATOR)?.wait_client().await?;
@@ -1829,7 +1845,7 @@ async fn spec_msg_vs_hrmp_latency() -> Result<(), anyhow::Error> {
 		env_logger::Env::default().filter_or(env_logger::DEFAULT_FILTER_ENV, "info"),
 	);
 
-	let network = spawn_network((SENDER_COLLATOR, SENDER_P2P_PORT), NetworkMode::Ordinary).await?;
+	let network = spawn_network(NetworkMode::Ordinary).await?;
 	let relay: OnlineClient<PolkadotConfig> = network.get_node("alice")?.wait_client().await?;
 	let sender: OnlineClient<PolkadotConfig> =
 		network.get_node(SENDER_COLLATOR)?.wait_client().await?;
@@ -2100,8 +2116,7 @@ async fn spec_msg_survives_relay_forks() -> Result<(), anyhow::Error> {
 	let _ = env_logger::try_init_from_env(
 		env_logger::Env::default().filter_or(env_logger::DEFAULT_FILTER_ENV, "info"),
 	);
-	let network =
-		spawn_network((SENDER_COLLATOR, SENDER_P2P_PORT), NetworkMode::RelayForks).await?;
+	let network = spawn_network(NetworkMode::RelayForks).await?;
 	let relay: OnlineClient<PolkadotConfig> = network.get_node("alice")?.wait_client().await?;
 	let sender: OnlineClient<PolkadotConfig> =
 		network.get_node(SENDER_COLLATOR)?.wait_client().await?;
@@ -2404,7 +2419,7 @@ async fn spec_msg_consumes_in_each_bundles_first_block() -> Result<(), anyhow::E
 	let _ = env_logger::try_init_from_env(
 		env_logger::Env::default().filter_or(env_logger::DEFAULT_FILTER_ENV, "info"),
 	);
-	let network = spawn_network((SENDER_COLLATOR, SENDER_P2P_PORT), NetworkMode::Ordinary).await?;
+	let network = spawn_network(NetworkMode::Ordinary).await?;
 	let sender: OnlineClient<PolkadotConfig> =
 		network.get_node(SENDER_COLLATOR)?.wait_client().await?;
 	let receiver: OnlineClient<PolkadotConfig> =
@@ -3174,13 +3189,6 @@ async fn follow_delivery(
 		.map_err(|_| anyhow!("XCM not executed within 5 minutes"))?
 }
 
-/// `--spec-msg-peer` for the collator `name` of `para`, listening on `port`.
-fn peer_arg(para: u32, name: &str, port: u16) -> Result<String, anyhow::Error> {
-	let (_, peer_id) = zombienet_orchestrator::generators::generate_node_identity(name)
-		.map_err(|e| anyhow!("peer id of {name}: {e}"))?;
-	Ok(format!("{para}=/ip4/127.0.0.1/tcp/{port}/ws/p2p/{peer_id}"))
-}
-
 #[derive(PartialEq, Eq)]
 enum NetworkMode {
 	Ordinary,
@@ -3189,13 +3197,19 @@ enum NetworkMode {
 	ThreeParachains,
 	/// The validators run Malus `withhold-availability` for the sender, gated by this file.
 	Withhold(std::path::PathBuf),
+	/// The sender chain also has [`HIDDEN_NODE`], a full node that publishes no provider record on
+	/// the relay chain DHT (`--no-dht-bootnode`): only the sender's own DHT knows it.
+	HiddenSenderNode,
 }
 
-/// Peers fetch the sender's streams from `sender_node`, which can be a late full node.
-async fn spawn_network(
-	sender_node: (&str, u16),
-	mode: NetworkMode,
-) -> Result<Network<LocalFileSystem>, anyhow::Error> {
+/// A full node of the sender chain the relay chain DHT does not name, in
+/// [`NetworkMode::HiddenSenderNode`].
+const HIDDEN_NODE: &str = "eve";
+const HIDDEN_P2P_PORT: u16 = 30_502;
+const HIDDEN_RPC_PORT: u16 = 30_513;
+
+/// No node is told any peer: each finds the other chains' nodes through the relay chain DHT.
+async fn spawn_network(mode: NetworkMode) -> Result<Network<LocalFileSystem>, anyhow::Error> {
 	let images = zombienet_sdk::environment::get_images_from_env();
 	let mut nodes = vec![
 		(SENDER, SENDER_COLLATOR, SENDER_P2P_PORT, SENDER_RPC_PORT),
@@ -3264,7 +3278,8 @@ async fn spawn_network(
 	for &(id, name, p2p, rpc) in &nodes {
 		let mut args = vec![
 			("-lparachain=debug,spec-msg=debug,xcm=info,cumulus-collator=debug,\
-			  runtime::spec-msg=debug,runtime::parachain-system=debug")
+			  runtime::spec-msg=debug,runtime::parachain-system=debug,\
+			  relay-peers=debug,para-peers=debug")
 				.into(),
 			("--force-authoring").into(),
 			("--authoring", "slot-based").into(),
@@ -3274,23 +3289,34 @@ async fn spawn_network(
 			// A relay reorg can leave the next core building on a losing parachain fork.
 			args.push(("--state-pruning", "archive").into());
 		}
-		for &(peer_id, peer_name, peer_port, _) in &nodes {
-			if peer_id != id {
-				let (name, port) =
-					if peer_id == SENDER { sender_node } else { (peer_name, peer_port) };
-				let peer = peer_arg(peer_id, name, port)?;
-				args.push(("--spec-msg-peer", peer.as_str()).into());
-			}
-		}
+		let hidden = (mode == NetworkMode::HiddenSenderNode && id == SENDER).then(|| {
+			let args: Vec<zombienet_sdk::Arg> = vec![
+				("-lspec-msg=debug,para-peers=debug").into(),
+				("--enable-spec-msg").into(),
+				("--no-dht-bootnode").into(),
+			];
+			args
+		});
 		network = network.with_parachain(|p| {
-			p.with_id(id)
+			let p = p
+				.with_id(id)
 				.with_default_command("polkadot-parachain")
 				.with_default_image(images.cumulus.as_str())
 				.with_chain(format!("penpal-rococo-{id}").as_str())
 				// Separate protocol IDs prevent cross-chain block announcements and genesis bans.
 				.with_raw_spec_override(serde_json::json!({ "protocolId": format!("penpal-{id}") }))
-				.with_default_args(args)
-				.with_collator(|n| n.with_name(name).with_p2p_port(p2p).with_rpc_port(rpc))
+				.with_default_args(args);
+			let p = p.with_collator(|n| n.with_name(name).with_p2p_port(p2p).with_rpc_port(rpc));
+			match hidden {
+				Some(args) => p.with_collator(|n| {
+					n.with_name(HIDDEN_NODE)
+						.validator(false)
+						.with_p2p_port(HIDDEN_P2P_PORT)
+						.with_rpc_port(HIDDEN_RPC_PORT)
+						.with_args(args)
+				}),
+				None => p,
+			}
 		});
 	}
 	let config = network
@@ -3313,3 +3339,6 @@ async fn spawn_network(
 	assign_cores(&relay, RECEIVER, vec![1]).await?;
 	Ok(network)
 }
+
+#[path = "spec_msg_discovery.rs"]
+mod discovery;
