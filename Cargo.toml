@@ -1598,3 +1598,7 @@ twox-hash = { opt-level = 3 }
 wasmi = { opt-level = 3 }
 x25519-dalek = { opt-level = 3 }
 zeroize = { opt-level = 3 }
+
+[patch.crates-io]
+# Runtime Kademlia registration (paritytech/litep2p#697, merged), until a release includes it.
+litep2p = { git = "https://github.com/paritytech/litep2p", rev = "c90f5357b3fab42cf5c7cb49ec52e108372bf7bf" }
