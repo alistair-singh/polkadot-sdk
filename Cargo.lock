@@ -11385,7 +11385,7 @@ dependencies = [
 [[package]]
 name = "litep2p"
 version = "0.18.0"
-source = "git+https://github.com/alistair-singh/litep2p?rev=b3a44b8ee780b5bce9ceb844e07d7e63f44a1af9#b3a44b8ee780b5bce9ceb844e07d7e63f44a1af9"
+source = "git+https://github.com/paritytech/litep2p?rev=c90f5357b3fab42cf5c7cb49ec52e108372bf7bf#c90f5357b3fab42cf5c7cb49ec52e108372bf7bf"
 dependencies = [
  "async-trait",
  "bs58",
