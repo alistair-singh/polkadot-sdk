@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: 2023 Snowfork <hello@snowfork.com>
 //! Weighs a mainnet-sized update: 7,168 core members, real signatures, no `core_root`. The files
-//! come from `pq-proofs mainnet` and are too big to commit; see `poc-plan.md` for how to make them.
+//! come from `pq-proofs mainnet` and are too big to commit. `relayers-pq/README.md` in Snowfork/snowbridge says how to make them;
+//! set `PQ_MAINNET_DIR` to their folder (absolute path) when building.
 use super::{Pallet, *};
 use codec::DecodeAll;
 use frame_benchmarking::v2::*;
@@ -11,8 +12,8 @@ macro_rules! fixture {
 	($n:literal) => {
 		DecodeAll::decode_all(
 			&mut &include_bytes!(concat!(
-				env!("CARGO_MANIFEST_DIR"),
-				"/../../../../../../out/pq-proofs/mainnet/",
+				env!("PQ_MAINNET_DIR"),
+				"/",
 				$n,
 				".scale"
 			))[..],

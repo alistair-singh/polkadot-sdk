@@ -26,10 +26,7 @@ impl Config for Test {
 	type WeightInfo = ();
 }
 
-const DIR: &str = concat!(
-	env!("CARGO_MANIFEST_DIR"),
-	"/../../../../../../prototypes/pq-proofs/fixtures/small-core"
-);
+const DIR: &str = pq::FIXTURES;
 fn read<X: DecodeAll>(name: &str) -> X {
 	X::decode_all(&mut &std::fs::read(format!("{DIR}/{name}.scale")).unwrap()[..]).unwrap()
 }

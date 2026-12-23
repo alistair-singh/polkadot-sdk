@@ -317,8 +317,7 @@ mod pq {
 	use sp_keyring::Sr25519Keyring::Alice;
 
 	fn read<X: DecodeAll>(dir: &str, name: &str) -> X {
-		let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../../../../..");
-		let bytes = std::fs::read(format!("{root}/{dir}/{name}.scale")).unwrap();
+		let bytes = std::fs::read(format!("{dir}/{name}.scale")).unwrap();
 		X::decode_all(&mut &bytes[..]).unwrap()
 	}
 	fn call(update: Update) -> RuntimeCall {
@@ -347,7 +346,7 @@ mod pq {
 
 	#[test]
 	fn successful_updates_are_free_and_failed_ones_pay() {
-		let dir = "prototypes/pq-proofs/fixtures/small-core";
+		let dir = snowbridge_pallet_ethereum_client_pq::pq::FIXTURES;
 		bootstrapped(dir, || {
 			for e in 20..28 {
 				let (update, before): (Update, _) =
@@ -362,11 +361,11 @@ mod pq {
 	}
 
 	/// Runs a mainnet-sized update and compares it with BridgeHub Polkadot's limits, which are
-	/// tighter than Westend's. The files are made by `pq-proofs mainnet` and aren't committed.
+	/// tighter than Westend's. The files are made by `pq-proofs mainnet` in Snowfork/snowbridge.
 	#[test]
-	#[ignore = "needs out/pq-proofs/mainnet"]
+	#[ignore = "needs PQ_MAINNET_DIR"]
 	fn mainnet_sized_update_fits_in_a_block() {
-		let dir = "out/pq-proofs/mainnet";
+		let dir = &std::env::var("PQ_MAINNET_DIR").unwrap();
 		bootstrapped(dir, || {
 			let update: Update = read(dir, "update-00497913");
 			let signatures = update.confirmation.votes[0].signatures.len();
