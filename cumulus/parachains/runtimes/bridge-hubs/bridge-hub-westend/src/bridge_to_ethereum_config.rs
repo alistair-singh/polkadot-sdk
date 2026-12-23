@@ -297,6 +297,11 @@ parameter_types! {
 	};
 }
 
+impl snowbridge_pallet_ethereum_client_pq::Config for Runtime {
+	type FreeHeadersInterval = ConstU32<SLOTS_PER_EPOCH>;
+	type WeightInfo = crate::weights::snowbridge_pallet_ethereum_client_pq::WeightInfo<Runtime>;
+}
+
 impl snowbridge_pallet_ethereum_client::Config for Runtime {
 	type RuntimeEvent = RuntimeEvent;
 	type ForkVersions = ChainForkVersions;

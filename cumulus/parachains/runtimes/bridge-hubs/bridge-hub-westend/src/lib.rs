@@ -548,6 +548,7 @@ construct_runtime!(
 		EthereumOutboundQueue: snowbridge_pallet_outbound_queue = 81,
 		EthereumBeaconClient: snowbridge_pallet_ethereum_client = 82,
 		EthereumSystem: snowbridge_pallet_system = 83,
+		EthereumBeaconClientPq: snowbridge_pallet_ethereum_client_pq = 84,
 
 		EthereumSystemV2: snowbridge_pallet_system_v2 = 90,
 		EthereumInboundQueueV2: snowbridge_pallet_inbound_queue_v2 = 91,
@@ -608,6 +609,7 @@ mod benches {
 		// Ethereum Bridge V1
 		[snowbridge_pallet_system, EthereumSystem]
 		[snowbridge_pallet_ethereum_client, EthereumBeaconClient]
+		[snowbridge_pallet_ethereum_client_pq, EthereumBeaconClientPq]
 		[snowbridge_pallet_inbound_queue, EthereumInboundQueue]
 		[snowbridge_pallet_outbound_queue, EthereumOutboundQueue]
 		// Ethereum Bridge V2

@@ -3519,6 +3519,7 @@ dependencies = [
  "snowbridge-outbound-queue-runtime-api",
  "snowbridge-outbound-queue-v2-runtime-api",
  "snowbridge-pallet-ethereum-client",
+ "snowbridge-pallet-ethereum-client-pq",
  "snowbridge-pallet-inbound-queue",
  "snowbridge-pallet-inbound-queue-fixtures",
  "snowbridge-pallet-inbound-queue-v2",
@@ -10238,6 +10239,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "keccak256"
+version = "0.1.0"
+source = "git+https://github.com/leanEthereum/leanVM?rev=bf2fbc09607809b6f000755e0a2d435c1005b074#bf2fbc09607809b6f000755e0a2d435c1005b074"
+
+[[package]]
 name = "keystream"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10427,6 +10433,14 @@ name = "lazycell"
 version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "830d08ce1d1d941e6b30645f1a0eb5643013d835ce3779a5fc208261dbe10f55"
+
+[[package]]
+name = "lean_xmss"
+version = "0.1.0"
+source = "git+https://github.com/leanEthereum/leanVM?rev=bf2fbc09607809b6f000755e0a2d435c1005b074#bf2fbc09607809b6f000755e0a2d435c1005b074"
+dependencies = [
+ "keccak256",
+]
 
 [[package]]
 name = "leb128"
@@ -19253,6 +19267,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5b40af805b3121feab8a3c29f04d8ad262fa8e0561883e7653e024ae4479e6de"
 
 [[package]]
+name = "pq-light-client"
+version = "0.1.0"
+source = "git+https://github.com/Snowfork/snowbridge?rev=9f1913b103bccf88c1a0876ffd96bdbd682ef282#9f1913b103bccf88c1a0876ffd96bdbd682ef282"
+dependencies = [
+ "hex",
+ "parity-scale-codec",
+ "scale-info",
+ "serde",
+ "sha2 0.10.9",
+ "slot-verify",
+]
+
+[[package]]
 name = "predicates"
 version = "3.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -24224,6 +24251,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "slot-verify"
+version = "0.1.0"
+source = "git+https://github.com/Snowfork/snowbridge?rev=9f1913b103bccf88c1a0876ffd96bdbd682ef282#9f1913b103bccf88c1a0876ffd96bdbd682ef282"
+dependencies = [
+ "lean_xmss",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "slotmap"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -24758,6 +24794,28 @@ dependencies = [
  "snowbridge-verification-primitives",
  "sp-core 28.0.0",
  "sp-std 14.0.0",
+]
+
+[[package]]
+name = "snowbridge-pallet-ethereum-client-pq"
+version = "0.1.0"
+dependencies = [
+ "alloy-primitives",
+ "frame-benchmarking",
+ "frame-support",
+ "frame-system",
+ "hex",
+ "parity-scale-codec",
+ "pq-light-client",
+ "scale-info",
+ "serde_json",
+ "snowbridge-beacon-primitives",
+ "snowbridge-core",
+ "snowbridge-verification-primitives",
+ "sp-core 28.0.0",
+ "sp-io 30.0.0",
+ "sp-runtime 31.0.1",
+ "tracing",
 ]
 
 [[package]]
