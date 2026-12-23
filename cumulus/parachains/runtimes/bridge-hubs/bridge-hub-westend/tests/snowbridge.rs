@@ -300,3 +300,98 @@ pub fn signed_assethub_user_cannot_forge_assethub_agent_origin() {
 			assert_eq!(committed_messages.len(), 0);
 		});
 }
+
+/// The PQ Orbit client in the real runtime: signed extrinsics, their weights and fees.
+mod pq {
+	use super::*;
+	use bridge_hub_westend_runtime::{
+		Balances, EthereumBeaconClientPq, RuntimeBlockWeights, RuntimeOrigin, System,
+	};
+	use codec::DecodeAll;
+	use frame_support::{
+		assert_ok,
+		dispatch::{DispatchClass, GetDispatchInfo},
+		traits::fungible::Mutate,
+	};
+	use snowbridge_pallet_ethereum_client_pq::{pq::Update, Call, CurrentCore};
+	use sp_keyring::Sr25519Keyring::Alice;
+
+	fn read<X: DecodeAll>(dir: &str, name: &str) -> X {
+		let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../../../../..");
+		let bytes = std::fs::read(format!("{root}/{dir}/{name}.scale")).unwrap();
+		X::decode_all(&mut &bytes[..]).unwrap()
+	}
+	fn call(update: Update) -> RuntimeCall {
+		Call::<Runtime>::submit { update: Box::new(update) }.into()
+	}
+	fn bootstrapped(dir: &str, test: impl FnOnce()) {
+		let keys = collator_session_keys();
+		bridge_hub_test_utils::ExtBuilder::<Runtime>::default()
+			.with_collators(keys.collators())
+			.with_session_keys(keys.session_keys())
+			.with_para_id(BRIDGE_HUB_WESTEND_PARACHAIN_ID.into())
+			.build()
+			.execute_with(|| {
+				Balances::mint_into(&Alice.to_account_id(), 1_000_000_000_000_000).unwrap();
+				assert_ok!(EthereumBeaconClientPq::force_checkpoint(
+					RuntimeOrigin::root(),
+					read(dir, "config"),
+					Box::new(read(dir, "snapshot"))
+				));
+				test()
+			})
+	}
+	fn balance() -> Balance {
+		Balances::free_balance(Alice.to_account_id())
+	}
+
+	#[test]
+	fn successful_updates_are_free_and_failed_ones_pay() {
+		let dir = "prototypes/pq-proofs/fixtures/small-core";
+		bootstrapped(dir, || {
+			for e in 20..28 {
+				let (update, before): (Update, _) =
+					(read(dir, &format!("update-{e:08}")), balance());
+				assert_ok!(construct_and_apply_extrinsic(Alice, call(update.clone())));
+				assert_eq!(balance(), before, "free");
+				assert_eq!(CurrentCore::<Runtime>::get().unwrap().epoch, e + 1);
+				assert!(construct_and_apply_extrinsic(Alice, call(update)).is_err(), "replay");
+				assert!(balance() < before, "a replay pays");
+			}
+		});
+	}
+
+	/// Runs a mainnet-sized update and compares it with BridgeHub Polkadot's limits, which are
+	/// tighter than Westend's. The files are made by `pq-proofs mainnet` and aren't committed.
+	#[test]
+	#[ignore = "needs out/pq-proofs/mainnet"]
+	fn mainnet_sized_update_fits_in_a_block() {
+		let dir = "out/pq-proofs/mainnet";
+		bootstrapped(dir, || {
+			let update: Update = read(dir, "update-00497913");
+			let signatures = update.confirmation.votes[0].signatures.len();
+			let call = call(update);
+			let (length, weight) =
+				(call.encoded_size() as u64, call.get_dispatch_info().call_weight);
+			let of = |x: u64, max: u64| x as f64 * 100.0 / max as f64;
+			let mib = 1u64 << 20;
+			println!("{signatures} signatures; length {length} = {:.1}% of 3.75 MiB; time {} ms = {:.1}% of 375 ms; proof with length {} = {:.1}% of 7.5 MiB",
+				of(length, 15 * mib / 4), weight.ref_time() / 1_000_000_000, of(weight.ref_time(), 375_000_000_000),
+				weight.proof_size() + length, of(weight.proof_size() + length, 15 * mib / 2));
+			assert!(
+				length < 15 * mib / 4 &&
+					weight.ref_time() < 375_000_000_000 &&
+					weight.proof_size() + length < 15 * mib / 2
+			);
+
+			let before = balance();
+			assert_ok!(construct_and_apply_extrinsic(Alice, call));
+			assert_eq!(balance(), before);
+			println!(
+				"block so far: {:?} of {:?}",
+				System::block_weight().get(DispatchClass::Normal),
+				RuntimeBlockWeights::get().get(DispatchClass::Normal).max_total
+			);
+		});
+	}
+}
